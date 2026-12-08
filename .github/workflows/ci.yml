@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Verify (tests, JaCoCo's report and check per module)
+        run: ./mvnw -B verify
+
+  factory:
+    name: Autopilot plugin and settings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The pinned copy is checked by the base branch's own script, never the one a pull request brings: a pull
+      # request that changed the copy and the script together would otherwise check itself (plugins/autopilot/README.md).
+      - name: The plugin is the pinned commit's copy
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+        run: git show "$BASE:plugins/autopilot/bin/autopilot-vendor" | bash -s -- --check
+      - name: The autopilot session's settings are what the generator writes
+        run: plugins/autopilot/bin/autopilot-settings --check

@@ -1,0 +1,6 @@
+target/
+.idea/
+*.iml
+.DS_Store
+.ai/runs/
+.ai/STOP

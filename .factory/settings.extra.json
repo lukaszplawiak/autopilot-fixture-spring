@@ -1,0 +1,19 @@
+{
+  "$comment": "This product's part of the autopilot session's settings, which plugins/autopilot/bin/autopilot-settings adds to the plugin's core, the profile's part and the rules it derives: the secret files of a Spring Boot run here, and where the plugin is loaded from (the pinned copy). Edit this file, then run the generator; never edit .claude/settings.autopilot.json by hand.",
+  "permissions": {
+    "deny": [
+      "Read(**/application-local.yml)",
+      "Read(**/application-local.yaml)",
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  },
+  "extraKnownMarketplaces": {
+    "autopilot-fixture-spring": {
+      "source": {
+        "source": "directory",
+        "path": "./plugins"
+      }
+    }
+  }
+}

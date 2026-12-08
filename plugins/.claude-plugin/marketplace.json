@@ -1,0 +1,14 @@
+{
+  "name": "autopilot-fixture-spring",
+  "owner": {
+    "name": "lukaszplawiak"
+  },
+  "description": "This product's marketplace, under its own name (two clones of one name would run each other's hooks): the pinned copy of the autopilot plugin, plugins/autopilot/.",
+  "plugins": [
+    {
+      "name": "autopilot",
+      "source": "./autopilot",
+      "description": "The autopilot, a pinned copy (.factory/plugin.pin)."
+    }
+  ]
+}

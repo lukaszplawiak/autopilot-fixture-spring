@@ -1,0 +1,20 @@
+{
+  "$comment": "The project's settings: the plugin's marketplace and the plugin enabled, and the secret files no session reads.",
+  "extraKnownMarketplaces": {
+    "autopilot-fixture-spring": {
+      "source": {
+        "source": "directory",
+        "path": "./plugins"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "autopilot@autopilot-fixture-spring": true
+  },
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  }
+}

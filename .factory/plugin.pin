@@ -1,0 +1,4 @@
+# The autopilot plugin this product runs: plugins/autopilot/ is a copy of PLUGIN_SOURCE at PLUGIN_COMMIT
+# (plugins/autopilot/bin/autopilot-vendor, its --check in CI). Move the pin, run it, commit.
+PLUGIN_SOURCE=https://github.com/profitbuild/incident-platform.git
+PLUGIN_COMMIT=c599f13ba2b8387ac74b70d1d101f032880daab6
