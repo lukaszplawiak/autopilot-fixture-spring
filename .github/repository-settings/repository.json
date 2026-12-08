@@ -1,0 +1,9 @@
+{
+  "$comment": "The repository's people, read by the autopilot plugin's owner-login.sh: admins are the owner (whose PR approvals and labels count), writers the bot that pushes and opens pull requests.",
+  "admins": [
+    "lukaszplawiak"
+  ],
+  "writers": [
+    "lukaszplawiakbot"
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  // The owner's interactive container. The dispatcher's task container is task.json beside it (backlog #0-282).
+  "name": "autopilot-fixture-spring AI factory",
+  "build": {
+    "dockerfile": "Dockerfile",
+    // The firewall's one extra host, written into the image (backlog #0-283): the host's FACTORY_NTFY_SERVER, for phone
+    // notifications (docs/ai-factory.md, Setup 5). Unset: no extra host, and notify.sh reports it cannot send. Not the
+    // topic: a build argument stays readable in the image's history, and the topic is what lets anyone read the
+    // notifications. A server changed on the host takes a rebuild of the container.
+    // And Anthropic's hosts (backlog #0-313 AC7): this container's own login and API calls. task.json passes no
+    // argument (the dispatcher carries no `build.args`), so a task's container opens none of them and reaches the model
+    // through the dispatcher's proxy alone.
+    "args": {
+      "FACTORY_NTFY_SERVER": "${localEnv:FACTORY_NTFY_SERVER}",
+      "FACTORY_ANTHROPIC": "1"
+    }
+  },
+  "runArgs": [
+    "--cap-add=NET_ADMIN",
+    "--cap-add=NET_RAW",
+    "--add-host=host.docker.internal:host-gateway"
+  ],
+  "remoteUser": "dev",
+  // `dev` keeps uid 1000 (the Dockerfile's) on every host: on Linux the devcontainer CLI would otherwise give it the
+  // uid of the user who runs `devcontainer up`. In the build VM that user is `factory` under rootless Docker, and
+  // create.sh gives the clone to the subordinate uid that uid 1000 maps to; a cloud image's `factory` need not be uid 1000 (its `ubuntu` user holds it)
+  // (backlog #0-116, ADR-0057, review round 1). No effect on a Mac. On any other Linux host it applies too: a user
+  // whose uid is not 1000 there owns the bind-mounted checkout under a different uid than `dev`, and writes to it fail.
+  "updateRemoteUserUID": false,
+  // The container's main process runs as root; you and the agents work as `dev` (remoteUser). The
+  // docker-outside-of-docker feature's start script (docker-init.sh) needs root to proxy the host's Docker
+  // socket (root:root, 660 on Docker Desktop) to one `dev` may use. Run as `dev`, it calls sudo, which
+  // the Dockerfile allows `dev` only for init-firewall.sh, and the proxy never starts: no Docker for
+  // Testcontainers. Widening sudo (tee, rm, socat) would give `dev` root in a second way: Docker access
+  // already is root over this container (`docker exec -u 0` into it works), so code an agent runs can
+  // drop the firewall. Accepted for shadow mode, to be closed before auto-merge: backlog #0-116.
+  // Enter with `devcontainer exec`: a plain `docker exec` without `-u dev` lands as root.
+  "containerUser": "root",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=autopilot-fixture-spring-claude,target=/home/dev/.claude,type=volume",
+    // Shared with incident-platform's container on purpose: the bot's gh login and Maven's cache. Claude's is this
+    // product's own: ~/.claude holds the marketplace registration, and both products' plugins sit at /workspace/plugins.
+    "source=incident-platform-gh,target=/home/dev/.config/gh,type=volume",
+    "source=incident-platform-m2,target=/home/dev/.m2,type=volume"
+  ],
+  "containerEnv": {
+    // Every commit made in this container is the machine account's (#0-113), whoever types it: the
+    // variables win over any user.name/user.email, including a .gitconfig an IDE copies in from the host,
+    // and a rebuild keeps them. The address is the account's GitHub noreply one, so no real mailbox
+    // reaches the public history. Pushing as the bot is gh's login (a token in the gh volume).
+    "GIT_AUTHOR_NAME": "lukaszplawiakbot",
+    "GIT_AUTHOR_EMAIL": "340222835+lukaszplawiakbot@users.noreply.github.com",
+    "GIT_COMMITTER_NAME": "lukaszplawiakbot",
+    "GIT_COMMITTER_EMAIL": "340222835+lukaszplawiakbot@users.noreply.github.com",
+    // The autopilot's preflight refuses to start without these two (backlog #0-194, ADR-0052): the first says the
+    // session inherited this container's environment, the second is the login gh and the GIT_* names above must
+    // be, so that a run on the host, under the owner's identity, stops before its first agent.
+    "FACTORY_DEVCONTAINER": "1",
+    "FACTORY_BOT_LOGIN": "lukaszplawiakbot",
+    "TESTCONTAINERS_HOST_OVERRIDE": "host.docker.internal",
+    "TESTCONTAINERS_RYUK_DISABLED": "false",
+    "OLLAMA_URL": "http://host.docker.internal:11434",
+    "FACTORY_BASE_REF": "origin/main",
+    "FACTORY_NTFY_TOPIC": "${localEnv:FACTORY_NTFY_TOPIC}",
+    "FACTORY_NTFY_SERVER": "${localEnv:FACTORY_NTFY_SERVER}"
+  },
+  // No arguments: sudo allows none, and the ntfy host comes from the image (build.args above, backlog #0-283).
+  "postStartCommand": "sudo /usr/local/bin/init-firewall.sh",
+  "hostRequirements": {
+    "memory": "16gb"
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+      "moby": false
+    }
+  }
+}
