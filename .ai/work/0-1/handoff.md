@@ -1,33 +1,21 @@
-# Handoff: <item id>
-
-Facts only. No reasoning about why the change is good: reviewers judge it themselves. Updated by the
-implementer after every round.
+# Handoff: #0-1
 
 ## Changed
-- <file / endpoint / topic / migration / config key>: <what changed>
+- core `Discount`: compact constructor refuses a percent below 0 or above 100 with IllegalArgumentException("discount must be from 0 to 100 percent, was <n>"); javadoc states the range.
+- core `DiscountTest` (new), `QuoteCalculatorTest#aFullDiscountMakesTheQuoteFree`.
+- api `QuoteControllerTest#refusesADiscountOverAHundredPercent`, `#refusesANegativeDiscount`.
+- api production code unchanged: `QuoteController.badRequest` maps the exception to 400 `{"error": message}`.
+- `QuoteRequest.discountPercent` has no @Min/@Max on purpose: core's `Discount` constructor is the validation of that field (SEC-20, ARC-02); Bean Validation's default body has no `$.error`.
 
 ## How to verify
-- `./mvnw test -pl <module> -Dtest=<Class>` — <what it shows>
-
-## Tests changed and why
-- (only if an existing test changed) <test>: <the acceptance criterion or requirement that changed it>
+- `./mvnw -q verify -pl api -am` — passes.
 
 ## Deliberately out of scope
-- <thing>: <backlog item or reason>
+- Overflow handling in `amountOffCents`: bounded by existing exact arithmetic on the subtotal.
 
 ## Noticed, not touched
-- <defect elsewhere>: <file:line> — proposed backlog item: <one line>
+- none
 
 ## Follow-up needed
-<!-- Work this item showed is needed but is not part of it (plugins/autopilot/rules/planning.md, "Follow-ups"); at most 3.
-     The shipper turns each entry into a backlog item with **Autopilot:** proposed. Delete this comment
-     and leave the section empty when there is none. -->
-### <title, as a backlog item title>
-- Why: <what is missing and what fails or stays incomplete without it, 1–2 lines>
-- Touches: <module (packages), …>
-- Risk: <low|high> · Complexity: <low|medium|high>
-- Draft criteria:
-  - AC1. <observable, checkable by a test>
 
 ## Disputed
-- <finding id>: <reason, citing code or a rule>

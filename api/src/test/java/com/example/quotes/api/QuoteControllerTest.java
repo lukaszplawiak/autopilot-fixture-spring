@@ -1,5 +1,6 @@
 package com.example.quotes.api;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -32,6 +33,24 @@ class QuoteControllerTest {
                         {"lines": [], "discountPercent": 0}
                         """))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void refusesADiscountOverAHundredPercent() throws Exception {
+        mvc.perform(post("/quotes").contentType(MediaType.APPLICATION_JSON).content("""
+                        {"lines": [{"sku": "A-1", "quantity": 1, "unitPriceCents": 1000}], "discountPercent": 150}
+                        """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(containsString("0 to 100")));
+    }
+
+    @Test
+    void refusesANegativeDiscount() throws Exception {
+        mvc.perform(post("/quotes").contentType(MediaType.APPLICATION_JSON).content("""
+                        {"lines": [{"sku": "A-1", "quantity": 1, "unitPriceCents": 1000}], "discountPercent": -10}
+                        """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(containsString("0 to 100")));
     }
 
     @Test

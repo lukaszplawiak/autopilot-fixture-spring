@@ -15,3 +15,6 @@ NEXT: <stage>
 NEXT: architect
 - [architect] plan: compact constructor in `Discount` refuses percent outside 0..100 with IllegalArgumentException naming the range (as `LineItem` does); api production unchanged (`QuoteController.badRequest` maps it to 400 `{"error"}`); new `DiscountTest`, one case in `QuoteCalculatorTest`, two in `QuoteControllerTest`; ADR: none; modules: core, api; rules: GEN-01, GEN-24, GEN-30, ARC-02, ARC-03, SEC-20, SEC-21, DOC-10
 NEXT: implementer
+- [implementer r0] Discount range check in core; tests: DiscountTest, QuoteCalculatorTest, QuoteControllerTest; verify passed
+- [implementer rules] GEN-01: DiscountTest, QuoteControllerTest refuses* | GEN-24: only Discount and tests changed | GEN-30: tests assert "0 to 100" | ARC-02: Discount only | ARC-03: not applicable: controller untouched | SEC-20: Discount constructor, said in handoff.md | SEC-21: message carries range and value only | DOC-10: Discount javadoc
+NEXT: tests

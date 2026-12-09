@@ -1,11 +1,12 @@
-# Proofs: <item id>
-
-Each acceptance criterion and the evidence that shows it (`plugins/autopilot/rules/acceptance.md`). No pasted logs and
-no secrets: the full output is in `.ai/runs/<item>/` (gitignored), named here.
+# Proofs: #0-1
 
 | Criterion | Evidence | Kind |
 |---|---|---|
-| AC1 | `<Class>#<method>` asserts <outcome> | test |
-| AC2 | `.github/scripts/check-<x>.sh` fails without the change (its test case: `<name>`) | CI check |
+| AC1 | `DiscountTest#refusesADiscountOverAHundredPercent` | test |
+| AC2 | `DiscountTest#refusesANegativeDiscount` | test |
+| AC3 | `DiscountTest#acceptsZeroAndAHundredPercent`, `QuoteCalculatorTest#aFullDiscountMakesTheQuoteFree`, `QuoteCalculatorTest#sumsTheLines` | test |
+| AC4 | `QuoteControllerTest#refusesADiscountOverAHundredPercent` | test |
+| AC5 | `QuoteControllerTest#refusesANegativeDiscount` | test |
+| AC6 | `QuoteControllerTest#pricesAQuote`, `QuoteCalculatorTest#takesTheDiscountOffRoundedDownToACent` | test |
 
-Test run: `./mvnw verify -pl <modules>` — PASS, <n> tests, log `.ai/runs/<item>/tests-r<round>.log`.
+Test run: `./mvnw -q verify -pl api -am` — PASS; the gate's log goes to `.ai/runs/0-1/`.
