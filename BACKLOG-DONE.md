@@ -5,13 +5,13 @@ items are in [`BACKLOG.md`](BACKLOG.md).
 
 | # | Title | Delivered in |
 |---|---|---|
-| 0-1 | `Discount` refuses a percent outside 0 to 100, so `POST /quotes` answers 400 with the range; details in [the section](#0-1-a-discount-over-100-or-below-0-gives-a-wrong-total) | PR #pending |
+| 0-1 | `Discount` refuses a percent outside 0 to 100, so `POST /quotes` answers 400 with the range; details in [the section](#0-1-a-discount-over-100-or-below-0-gives-a-wrong-total) | PR #2 |
 
 ## Details
 
 ### 0-1. A discount over 100% or below 0% gives a wrong total
 
-**Type:** bug · **Priority:** Medium · **Status:** Done, PR #pending (2026-12-09)
+**Type:** bug · **Priority:** Medium · **Status:** Done, PR #2 (2026-12-09)
 **Autopilot:** ready · **Risk:** low · **Complexity:** low · **Depends on:** none
 **Touches:** core (com.example.quotes.core), api (com.example.quotes.api, test only)
 
