@@ -13,3 +13,5 @@ autopilot reads the last `NEXT:` line to resume an interrupted run.
 NEXT: <stage>
 - [start] started by start-item.sh; branch `fix/0-1-discount-percent-range-check`; base `3bbc1a089af38893743c7c7c66a590b44a2c1b15`
 NEXT: architect
+- [architect] plan: compact constructor in `Discount` refuses percent outside 0..100 with IllegalArgumentException naming the range (as `LineItem` does); api production unchanged (`QuoteController.badRequest` maps it to 400 `{"error"}`); new `DiscountTest`, one case in `QuoteCalculatorTest`, two in `QuoteControllerTest`; ADR: none; modules: core, api; rules: GEN-01, GEN-24, GEN-30, ARC-02, ARC-03, SEC-20, SEC-21, DOC-10
+NEXT: implementer
