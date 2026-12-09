@@ -25,6 +25,13 @@ class QuoteCalculatorTest {
     }
 
     @Test
+    void aFullDiscountMakesTheQuoteFree() {
+        var lines = List.of(new LineItem("A-1", 2, 1_000));
+
+        assertThat(calculator.totalCents(lines, new Discount(100))).isEqualTo(0);
+    }
+
+    @Test
     void refusesAQuoteWithNoLine() {
         assertThatThrownBy(() -> calculator.totalCents(List.of(), Discount.NONE))
                 .isInstanceOf(IllegalArgumentException.class)
