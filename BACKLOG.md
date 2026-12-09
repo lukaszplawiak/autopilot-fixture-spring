@@ -24,7 +24,7 @@ Known work that is not done yet. Code, comments and commits reference items as `
 
 ### 0-1. A discount over 100% or below 0% gives a wrong total
 
-**Type:** bug · **Priority:** Medium · **Status:** Open.
+**Type:** bug · **Priority:** Medium · **Status:** In progress — autopilot run 20261209-172937.
 **Autopilot:** ready · **Risk:** low · **Complexity:** low · **Depends on:** none
 **Touches:** core (com.example.quotes.core), api (com.example.quotes.api, test only)
 
