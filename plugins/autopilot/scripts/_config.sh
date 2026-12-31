@@ -58,16 +58,24 @@ CONFIG_CHECK_JQ='
   + (if has("labels") and ((.labels | type == "object" and (keys | sort) == (["autopilot","blocked","needsDecision","riskHigh","shadow","stop"])
         and all(.[]; str("^[^\\s].*$"))) | not)
      then ["labels does not name exactly autopilot, shadow, blocked, riskHigh, needsDecision, stop"] else [] end)
+  # A name of the kind the owner labels with, or one gh would split (backlog #0-372 AC10): a `human:` name would let the
+  # shipper set the word of the owner to the audits past the allow-list of the hook, and a comma makes one name two.
+  + (if has("labels") and (.labels | type == "object") and ([.labels[] | strings | select(test("^human:"; "i") or contains(","))] | length > 0)
+     then ["labels names one that starts with human: or holds a comma"] else [] end)
   + (if has("ciWorkflow") and (.ciWorkflow | str("^[A-Za-z0-9._-]+\\.ya?ml$") | not) then ["ciWorkflow is not a workflow file name"] else [] end)
   + (if has("queue") and ((.queue | type == "object" and (keys | sort) == ["files","kind"] and .kind == "backlog-md"
         and (.files | strs(".") and length > 0)) | not)
      then ["queue is not {kind: backlog-md, files: [...]}"] else [] end)
-  + (if has("protectedPaths") and ((.protectedPaths | type == "object" and keys == ["file"] and (.file | str("."))) | not)
-     then ["protectedPaths is not {file: <path>}"] else [] end)
+  + (if has("protectedPaths") and ((.protectedPaths | type == "object" and keys == ["file"] and .file == ".ai/rules/protected-paths.md") | not)
+     then ["protectedPaths is not {file: .ai/rules/protected-paths.md}"] else [] end)
   + (if has("gate") and ((.gate | type == "object" and keys == ["contract"] and .contract == "gate.schema.json") | not)
      then ["gate is not {contract: gate.schema.json}"] else [] end)
-  + (if has("verifierDomains") and ((.verifierDomains | strs("^[a-z0-9.-]+\\.[a-z]+/") and (unique | length) == length) | not)
-     then ["verifierDomains is not a list of distinct host/path prefixes"] else [] end)
+  # A host and the start of a path, never a whole host (FAC-S02, backlog #0-358): the first part of the path holds a letter
+  # or a digit, so `github.com/`, `github.com//x` and `github.com/./` are refused, in the characters the WebFetch hook lets
+  # through. An entry with `..` or `//` further on is accepted and matches nothing, as the hook refuses such a URL.
+  # Who else can write under the prefix is not readable from it: that stays the review of the entry.
+  + (if has("verifierDomains") and ((.verifierDomains | strs("^[a-z0-9][a-z0-9.-]*\\.[a-z]+/[A-Za-z0-9._~+-]*[A-Za-z0-9][A-Za-z0-9._~/+-]*$") and (unique | length) == length) | not)
+     then ["verifierDomains is not a list of distinct host/path prefixes (each a host and the start of a path, never a whole host)"] else [] end)
   + (if has("secretScan") and ((.secretScan | type == "object" and keys == ["command"]
         and (.command | str("^[A-Za-z0-9._][A-Za-z0-9._/-]*$")) and (.command | test("\\.\\.") | not)) | not)
      then ["secretScan is not {command: <a path in the repository>}"] else [] end)

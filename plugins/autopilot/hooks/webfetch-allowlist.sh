@@ -35,8 +35,8 @@ trap 'case $? in 0|2) ;; *) echo "BLOCKED by ${0##*/}: the guard failed (exit $?
 # (Here first, in review round 2 of #0-160: the autopilot's WebFetch allow rules are by host, so this hook
 # failing open would let any agent reach the six hosts.)
 
-# Host + path prefixes, each a host and the start of a path (.factory/autopilot.json's verifierDomains). A host other
-# than github.com and repo1.maven.org must also be in .devcontainer/init-firewall.sh (check-web-access.sh checks it).
+# Host + path prefixes, each a host and the start of a path (.factory/autopilot.json's verifierDomains). Every host
+# but github.com must also be in .devcontainer/init-firewall.sh (check-web-access.sh checks it).
 # The plugin's agent: a plugin agent's agent_type is `<plugin>:<agent>` (backlog #0-347, spike 4b.0).
 VERIFIER=autopilot:verifier
 
@@ -55,13 +55,19 @@ agent=$(json_get "$input" '.agent_type'); rc=$?
 json_checked "$rc" "the WebFetch guard"
 if [ "$agent" != "$VERIFIER" ]; then
     [ "$mode" = --interactive ] && exit 0
-    block "WebFetch is for the $VERIFIER agent only (this is ${agent:-the session itself}): an agent that reads untrusted text must not be able to send data out. Mark the claim unverified instead; the verifier checks it after the panel."
+    # Claude Code now and then starts a subagent of the owner's session in dontAsk, which reads as the autopilot's
+    # session here (autopilot_only); in 1 of 1,500 subagents measured on 2026-12-14 (backlog #0-401). The guard stays:
+    # the two cannot be told apart. The refusal says what the owner's agent can do instead.
+    owner=""
+    # The marker as autopilot_only reads it, so the two cannot disagree on whose session it is (review round 1).
+    [ "${FACTORY_SESSION:-}" = autopilot ] || owner=" If this is not the autopilot's session but the owner's, Claude Code started this agent in dontAsk mode, which reads as the autopilot's: start the agent again, or search with WebSearch (backlog #0-401)."
+    block "WebFetch is for the $VERIFIER agent only (this is ${agent:-the session itself}): an agent that reads untrusted text must not be able to send data out. Mark the claim unverified instead; the verifier checks it after the panel.$owner"
 fi
 
 # Read only for the verifier's fetch, the one that is checked against it.
 base_config 2>/dev/null || block "cannot read the verifier's domains from .factory/autopilot.json on the base, so the fetch is refused. Answer the claim as unverifiable."
 ALLOW_LIST=$(config_get '.verifierDomains[]') && [ -n "$ALLOW_LIST" ] || block "no verifierDomains in .factory/autopilot.json, so the fetch is refused. Answer the claim as unverifiable."
-HINT="Fetch only https://<one of these prefixes><id>, with no query string: $(printf '%s' "$ALLOW_LIST" | tr '\n' ' ')(for example https://osv.dev/vulnerability/GHSA-xxxx-xxxx-xxxx or https://repo1.maven.org/maven2/<group path>/<artifact>/maven-metadata.xml). If none of them can settle the claim, answer it as unverifiable."
+HINT="Fetch only https://<one of these prefixes><id>, with no query string: $(printf '%s' "$ALLOW_LIST" | tr '\n' ' ')(for example https://osv.dev/vulnerability/GHSA-xxxx-xxxx-xxxx). If none of them can settle the claim, answer it as unverifiable."
 
 url=$(json_get "$input" '.tool_input.url'); rc=$?
 json_checked "$rc" "the WebFetch guard"

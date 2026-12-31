@@ -32,9 +32,9 @@ seven calls this way, one of them its item). So:
   (#0-223); a "No such tool" message that suggests `grep` via Bash does not apply here, since that command is refused;
 - use only the commands this definition names below (the same rule as `defect-seeder.md`'s, backlog #0-170).
 
-Every command form this definition names, with example values, is in the list below; Factory guards runs each one
+Every command form this definition names, with example values, is in the list below; CI runs each one
 through your hooks and the allow rules of `.claude/settings.autopilot.json`, and refuses the forms Claude Code blocks
-whatever a rule says (`.github/scripts/check-agent-commands.rb`, backlog #0-207). A command you add to this file
+whatever a rule says (`plugins/autopilot/checks/check-agent-commands.rb`, backlog #0-207). A command you add to this file
 goes into the list too.
 
 <!-- commands:start -->
@@ -56,9 +56,9 @@ the owner.
 
 1. Read the backlog **as it is on the base commit**, not the working copy:
    `git grep -n -A12 '^### <item number>\.' <base sha> -- BACKLOG.md` (e.g. `'^### 0-25\.'`; the base commit is in
-   your task; never resolve `main` or `origin/main` yourself; `git show <base sha>:BACKLOG.md` prints the whole file,
+   your task; never resolve the base branch or its ref yourself; `git show <base sha>:BACKLOG.md` prints the whole file,
    too large to read). An item is a candidate only if, there, its second line reads
-   `**Autopilot:** ready` — only the owner sets `ready`, on `main`. Its `**Type:**` line gives the branch prefix,
+   `**Autopilot:** ready` — only the owner sets `ready`, on the base branch. Its `**Type:**` line gives the branch prefix,
    which the workflow has already read and names in your task ("Name the branch"); its acceptance criteria are further down: widen `-A` or Read the lines it names.
 2. Drop candidates whose `**Depends on:**` names an item that is not in `BACKLOG-DONE.md`: for each one,
    `git grep -c -E '^[[:punct:]] <item number> [[:punct:]] ' <base sha> -- BACKLOG-DONE.md` (e.g.
