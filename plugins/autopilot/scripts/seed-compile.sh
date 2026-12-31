@@ -7,17 +7,17 @@
 #   seed-compile.sh <branch> <change-head> <folded-head>
 #
 # Nothing compiled a plant before: in docs-after-p17 (2026-10-27) the seeder's `private static` method read the instance
-# field `id`, so incident-service did not build. Security and architecture said so, and the panel was measured on a
+# field `id`, so the planted module did not build. Security and architecture said so, and the panel was measured on a
 # defect easier to see than the pattern's, a reviewer free to block for the build and not for the rule. What to compile,
-# how, and how to read a failure is the configured profile's compile script (backlog #0-345; spring-boot: Maven's
-# `test-compile` of the modules the seeder's edit reaches, offline, `compiled: false` for no Java or a POM edit, the
-# compiler's first error named). This script holds what is the run's:
+# how, and how to read a failure is the configured profile's compile script (backlog #0-345: the modules the seeder's edit
+# reaches, offline, `compiled: false` when the edit holds no source the build compiles, the compiler's first error
+# named). This script holds what is the run's:
 #   - refused, with nothing built: a tree that is not on <branch> at <folded-head>, a <folded-head> whose parent is not
 #     <change-head>'s (not the fold of this change), a tree that is not clean; and a build that changed HEAD or a
 #     tracked file (a reviewer would not read what was compiled).
 # Not the full test gate (minutes and Docker per run, and a defect the tests catch would never reach the panel in the
 # autopilot), and no retry by the seeder. ADR-0044 decision 9.
-# Run by the seed-bugs workflow through factory-ops. Tested by .github/scripts/test-seed-branch.sh.
+# Run by the seed-bugs workflow through factory-ops. Tested by plugins/autopilot/tests/test-seed-branch.sh.
 # ============================================================
 set -uo pipefail
 . "$(dirname "$0")/_common.sh"

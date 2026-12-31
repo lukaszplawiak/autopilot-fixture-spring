@@ -17,6 +17,11 @@ clarify in round 3 should have been clarified before the picker ever saw it.
 2. **No open decision.** The item's `design` questions are answered in the item or an ADR. An item of type
    `design` is never ready as such: the decision is taken first (by the owner, recorded in an ADR), then
    the implementation becomes a ready item.
+   What was decided stands in one paragraph, `**Approach (decided).**`, confirmed by the owner: the existing mechanism
+   the change follows, where it goes, and what to avoid. A direction, not a list of steps; one sentence is enough for
+   a local edit. The architect follows it, so it holds what was decided and nothing that was not: an item whose
+   approach is still "to decide", or whose text elsewhere says otherwise, is not ready. Fixed (backlog #0-383): #0-73
+   was ready with an Approach the owner had just refused, the refusal only in its `**Ready check.**`.
 3. **No irreversible step left to the autopilot.** Any of these makes an item `Risk: high` (owner merges)
    or not ready at all:
    - a destructive or contract-breaking migration (drop, rename, narrowing, a `NOT NULL` without
@@ -75,7 +80,10 @@ clarify in round 3 should have been clarified before the picker ever saw it.
    screen, the frontend (the screens or components, the endpoints they call); the API (an endpoint or an
    event, or none) and the migration (the new migration, of which module, or none). An API or migration change is weighed by
    point 3. A frontend change cannot run in the autopilot yet — no frontend module, test gate or review rules
-   (backlog #0-333) — so such an item is `not-ready` with `**Depends on:** #0-333` until that is done.
+   (backlog #0-333) — so such an item is `not-ready` with `**Depends on:** #0-333` until that is done. In Touches the
+   impact goes inside the parentheses of its module (`orders-service (orders.api; no migration)`), never after a
+   `;` or outside them: that text reads as a module the configuration does not know, and `check-queue.sh` refuses a
+   ready item with one (backlog #0-201).
 
 Points 9–11 (backlog #0-327, ADR-0066 point 4): the owner checks about 25 items a week by hand, features and bugs
 found in production; an item ready for the implementer still left the owner guessing what to test.
@@ -83,7 +91,8 @@ found in production; an item ready for the implementer still left the owner gues
 ## Not ready, on purpose
 
 Items of type `design` (until decided), anything the owner wants to do by hand to learn from, and
-`human-only` items such as repository settings (#0-113).
+`human-only` items such as repository settings (#0-113). A `human-only` item may still stand in the queue, in the
+owner's order (`planning.md`, "What may be queued"): the autopilot passes over it.
 
 `proposed` items: follow-ups the shipper created from an implementer's "Follow-up needed"
 (`planning.md`, "Follow-ups"). They are drafts written by an agent; they become `ready` like any other

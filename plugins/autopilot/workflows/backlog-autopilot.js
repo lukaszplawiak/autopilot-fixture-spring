@@ -1,7 +1,7 @@
 export const meta = {
   name: 'backlog-autopilot',
   description: 'Takes one ready backlog item from pick to pull request: plan, implement, test gate, review panel, verification, acceptance, ship. Shadow mode by default.',
-  phases: ['Preflight', 'Pick', 'Plan', 'Implement', 'Review', 'Acceptance', 'Ship'],
+  phases: ['Preflight', 'Pick', 'Plan', 'Implement', 'Review', 'Settle', 'Acceptance', 'Ship'],
 }
 
 // ============================================================================================
@@ -9,7 +9,8 @@ export const meta = {
 //   claude --settings .claude/settings.autopilot.json      then   /autopilot:backlog-autopilot
 // Which item: decided in code by plugins/autopilot/scripts/next-item.sh — a ready follow-up of a done item first,
 // then a ready bug of Priority High (backlog #0-329), then the approved queue (.ai/plan/queue.md), strictly
-// row by row, or priority order while there is no queue. One item at a time; the autopilot never runs two.
+// row by row but for the owner's human-only rows, which it passes over (backlog #0-402), or priority order while there
+// is no queue. One item at a time; the autopilot never runs two.
 // Rules: the implementer always reads the core rule files (general, architecture, security); the
 // architect's plan selects the rules of the other files that apply; after implementing, a rule file the
 // diff calls for (changed-paths.sh "ruleFiles") from which the plan listed no rule triggers a self-check
@@ -34,7 +35,7 @@ export const meta = {
 //                               runs the panel again, and a claim it raises for the first time stops the item
 //                               again instead of passing unread (backlog #0-160, review round 1)
 //
-// Tested by .github/scripts/test-autopilot-workflow.mjs (backlog #0-163), which evaluates this text with a fake agent():
+// Tested by plugins/autopilot/tests/test-autopilot-workflow.mjs (backlog #0-163), which evaluates this text with a fake agent():
 // it reads the helpers up to the `// ---- run` marker below, so keep the `helpers` and `run` marker lines, each once.
 //
 // The script decides; agents only do. Every branch below is code, every limit is a constant, and a
@@ -94,8 +95,17 @@ const target = { baseBranch: null, labels: null }
 const targetLine = () => `Base branch: ${target.baseBranch}. Labels (role: name): ${JSON.stringify(target.labels)}.`
 const CLAIM_ID = /^ver-[0-9a-f]{8}$/
 const ACCEPT_UNVERIFIABLE = new Set(Array.isArray(params?.acceptUnverifiable) && params?.branch ? params.acceptUnverifiable : [])
-const record = { item: null, source: null, implementer: null, plannedRules: [], selfCheck: null, scope: null,
-  rounds: [], acceptance: null, tests: [], nonBlocking: [], adrs: [], local: null, verification: [], unsettled: [] }
+const record = { item: null, source: null, implementer: null, plannedRules: [], selfCheck: null,
+  // Always a category, never null (backlog #0-228): a run BLOCKED before a test gate passed says `not-measured`. Fixed: it
+  // was set once, after acceptance, so a BLOCKED run's shipper got null and wrote prose the audit misread.
+  scope: scopeOf(null, null, null),
+  // On a resume (backlog #0-226): no architect ran, so there is no plan to compare, and why the item's Touches could not
+  // be read, if it could not (resume-item.sh). null on a fresh run.
+  resumed: null,
+  rounds: [], acceptance: null, tests: [], nonBlocking: [], adrs: [], local: null, verification: [], unsettled: [],
+  // The claim-settling round (backlog #0-415): its outcome for the PR and the audit, the claims it settled by a test,
+  // and those it gave and did not settle, which stay open whatever a later verdict says.
+  settle: null, settled: [], carried: [] }
 
 // ---------------------------------------------------------------- helpers
 
@@ -107,7 +117,7 @@ let noAnswer = null
 
 // Fixed (backlog #0-206): an agent that ends without its structured answer (its maxTurns spent, the runtime's
 // error) made agent() throw, and the exception ended the whole workflow before any caller's `stopItem` ran: runs
-// wf_bc03d7e8-742 (the architect, 40 turns) and wf_c1597fde-23e (the implementer, 120 turns) left `.ai/runs/LOCK`
+// wf_bc03d7e8-742 (the architect, 40 turns) and wf_c1597fde-23e (the implementer, 120 turns) left the lock (`.git/autopilot/LOCK`)
 // with no state recorded, no draft PR and no notification. Every agent call goes through here, so here it becomes
 // the `null` every caller already stops on ("… gave no answer"), and the reason is kept for the stop. The calls
 // inside stopItem are covered the same way: a shipper that fails still lets `state.sh record` release the lock. If
@@ -197,7 +207,10 @@ const BACK_TO_MAIN = answerOf({ onMain: { type: 'boolean' }, left: { type: 'stri
   reason: { type: 'string' } })
 const NOTIFIED = answerOf({ sent: { type: 'boolean' }, reason: { type: 'string' } })
 const STARTED = answerOf({ branch: { type: 'string' }, workDir: { type: 'string' }, head: { type: 'string' } })
-const RESUMED = answerOf({ branch: { type: 'string' }, item: { type: 'string' }, head: { type: 'string' } })
+const RESUMED = answerOf({ branch: { type: 'string' }, item: { type: 'string' }, head: { type: 'string' },
+  modules: { type: ['array', 'null'], items: { type: 'string' } }, touchesUnread: { type: ['string', 'null'] },
+  risk: { type: ['string', 'null'] }, complexity: { type: ['string', 'null'] },
+  autopilot: { type: ['string', 'null'] } })   // backlog #0-226
 const CLEANED = answerOf({ pr: { type: 'number' }, branch: { type: 'string' }, item: { type: 'string' },
   deletedLocal: { type: 'boolean' }, remoteLeft: { type: 'boolean' } })   // cleanup-merged.sh, backlog #0-326
 // `result` is the local model's answer: `claude -p --output-format json`'s text, or its whole output if it has none.
@@ -245,12 +258,24 @@ const IMPL = {
     fixed: { type: 'array', items: { type: 'string' } },
     disputed: { type: 'array', items: ANY_OBJECT }, noticedNotTouched: { type: 'array', items: { type: 'string' } } },
 }
+// The implementer's answer in the claim-settling round (backlog #0-415): per claim id, the test that shows it, or why not.
+const SETTLE = {
+  type: 'object', required: ['blocked', 'headSha', 'claims'],
+  properties: { blocked: { type: 'boolean' }, reason: { type: ['string', 'null'] }, headSha: { type: 'string' },
+    commits: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' },
+    claims: { type: 'array', items: { type: 'object', required: ['id'], properties: { id: { type: 'string' },
+      test: { type: ['string', 'null'] }, reason: { type: ['string', 'null'] } } } } },
+}
+// rewind-branch.sh's answer (backlog #0-415): the head it went back to and the commits it dropped.
+const REWIND = answerOf({ head: { type: 'string' }, dropped: { type: 'array', items: { type: 'string' } } })
 const TESTS = answerOf({ status: { type: 'string', enum: ['pass', 'fixable', 'stop'] }, exitCode: { type: 'number' },
   modules: { type: 'string' }, log: { type: 'string' }, head: { type: 'string' }, artifact: { type: ['string', 'null'] },
   summary: { type: 'array', items: { type: 'string' } } })
 const STRINGS = { type: 'array', items: { type: 'string' } }
+// deltaOutsideTests: the delta's files that are not a new test of the profile's testPaths, null without a previous
+// commit (backlog #0-415, the claim-settling round).
 const PATHS = answerOf({ base: { type: 'string' }, mergeBase: { type: 'string' }, head: { type: 'string' }, files: STRINGS,
-  delta: STRINGS, modules: STRINGS, areas: STRINGS, ruleFiles: STRINGS, protectedTouched: STRINGS,
+  delta: STRINGS, deltaOutsideTests: { type: ['array', 'null'], items: { type: 'string' } }, modules: STRINGS, areas: STRINGS, ruleFiles: STRINGS, protectedTouched: STRINGS,
   allModules: { type: 'boolean' }, dimensions: STRINGS, humanReasons: STRINGS, details: { type: 'object' },
   docsTouched: { type: 'boolean' }, readyFlagAdded: { type: 'boolean' }, buildConfigChanged: STRINGS,
   claudeMdOutsideBlocks: { type: 'boolean' }, needsHuman: { type: 'boolean' } })
@@ -259,8 +284,12 @@ const FINDING = {
   properties: { id: { type: 'string' }, ruleId: { type: 'string' }, file: { type: 'string' }, line: { type: ['number', 'null'] },
     issue: { type: 'string' }, impact: { type: 'string' }, fix: { type: 'string' }, isRegression: { type: 'boolean' } },
 }
+// Every key of the verdict JSON of `_common.md` is required (backlog #0-385): one left out read as "checked, none" (an
+// `unverified` the reviewer forgot reached no verifier), and the audit could not tell the two apart. Required, it is a
+// schema error the runtime has the reviewer correct; an empty list still passes.
 const VERDICT = {
-  type: 'object', required: ['dimension', 'verdict', 'blocking', 'nonBlocking', 'resolved', 'upheldDisputes'],
+  type: 'object', required: ['dimension', 'round', 'verdict', 'blocking', 'nonBlocking', 'resolved', 'upheldDisputes',
+    'outOfScope', 'ruleGap', 'unverified'],
   properties: {
     dimension: { type: 'string' }, round: { type: 'number' },
     verdict: { type: 'string', enum: ['APPROVE', 'CHANGES_REQUESTED', 'NEEDS_HUMAN'] },
@@ -324,7 +353,7 @@ async function enterPhase(name) {
   await heartbeat()
 }
 
-// The run's heartbeat (backlog #0-251): `.ai/runs/LOCK` turns stale FACTORY_LOCK_HOURS after its mtime, and it was
+// The run's heartbeat (backlog #0-251): the lock (`.git/autopilot/LOCK`) turns stale FACTORY_LOCK_HOURS after its mtime, and it was
 // written once, at the start, so a live run longer than that could be taken over by another session's preflight. The
 // workflow's code runs only between agents, so it refreshes the lock there: at every phase, review round and test-gate
 // attempt; the window then counts from the run's last stage, and a dead run's lock still turns stale. Only once the
@@ -388,9 +417,12 @@ function ruleFilesOf(rules) {
 // Touches (at /autopilot:ready), the architect's modules (just before implementing), the diff (after). A prediction
 // "holds" when the diff stays within it; predicting more than happened is not a miss. Which prediction
 // failed says which stage was off (plugins/autopilot/rules/audit.md, "Signals"). Measured, never a gate.
+// Compared at every test gate that passed, so a BLOCKED run says it too (backlog #0-228). On a resume Touches is the
+// item's on the base commit and there is no plan (backlog #0-226: it had neither, so it was always `not-measured`).
 // The categories below are read by plugins/autopilot/scripts/audit-data.sh (backlog #0-121), which counts every category
-// except consistent, within-plan, within-touches and not-measured as a pipeline case: a new category here must be
-// added there (as clean or as a miss), to the Signals table and the "Pipeline audit" case list in plugins/autopilot/rules/audit.md.
+// except consistent, within-plan, within-touches and not-measured as a pipeline case, and one it does not know as
+// `scope:unreadable`: a new category here must be added there (scope_categories, which a test holds equal to these), to
+// the Signals table and the "Pipeline audit" case list in plugins/autopilot/rules/audit.md.
 function scopeOf(touches, planned, actual) {
   const set = (x) => (Array.isArray(x) && x.length ? [...new Set(x)].sort() : null)
   const t = set(touches), p = set(planned), a = set(actual)
@@ -414,31 +446,39 @@ function valid(v) {
     && Array.isArray(v.upheldDisputes) && v.blocking.every((f) => f.id && f.ruleId && f.impact)
 }
 
-// Test gate: run, let the implementer fix a fixable failure up to MAX_TEST_FIXES times.
-async function testGate(item, round) {
-  for (let attempt = 0; attempt <= MAX_TEST_FIXES; attempt++) {
+// Test gate: run, let the implementer fix a fixable failure up to MAX_TEST_FIXES times. The path gate comes before every
+// build: a plugin or build change on the branch must be flagged before the gate's build runs it.
+// Fixed (backlog #0-362): the path gate ran once, before the first build, so a fix-tests commit was built and shipped with
+// its paths judged by no one, and the panel and the verifier were given the HEAD before it. The paths this answers with
+// are the tested commit's. They replace the call that asked changed-paths.sh for the HEAD after the build:
+// run-tests.sh itself refuses a HEAD or a tree its build moved, and the commit it tested must be the one judged here.
+// `maxFixes`: the claim-settling round's gate allows none (backlog #0-415: a red gate there takes the round back).
+// After a rewind the next gate builds clean (`cleanNext`, run-tests.sh --clean): a build that does not clean keeps what
+// the dropped round built, a removed resource included.
+async function testGate(item, round, previousSha, { maxFixes = MAX_TEST_FIXES } = {}) {
+  for (let attempt = 0; attempt <= maxFixes; attempt++) {
+    const pg = await pathGate(previousSha)
+    if (!pg.ok) return pg
     await heartbeat()
-    const t = await ops('run-tests.sh', [item.id, `${round}-${attempt}`, base.ref], TESTS, `tests r${round}`)
+    const t = await ops('run-tests.sh', [...(cleanNext ? ['--clean'] : []), item.id, `${round}-${attempt}`, base.ref], TESTS, `tests r${round}`)
     if (!t) return { ok: false, reason: 'test gate returned no result' }
     if (!['pass', 'fixable', 'stop'].includes(t.status)) return { ok: false, reason: `test gate gave no status: ${String(failureOf(t) ?? 'no reason given').slice(0, 300)}` }
     if (t.status === 'stop') return { ok: false, reason: `test gate stopped (log ${t.log}): ${(t.summary ?? []).slice(-3).join(' | ')}` }
-    const head = await ops('changed-paths.sh', [base.ref], PATHS, 'head check')
-    if (!head || !t.head || t.head !== head.head) {
-      const why = failureOf(head)
-      return { ok: false, reason: why ? `changed-paths could not read the branch HEAD: ${String(why).slice(0, 300)}` : `the tested commit (${t.head}) is not the branch HEAD (${head?.head}): something changed the tree during the gate` }
+    if (!t.head || t.head !== pg.paths.head) {
+      return { ok: false, reason: `the tested commit (${t.head}) is not the branch HEAD (${pg.paths.head}): something changed the tree during the gate` }
     }
     record.tests.push({ round, attempt, status: t.status, modules: t.modules, artifact: t.artifact ?? null })
     // A pass without its artifact would send the reviewers back to "the gate passed" (backlog #0-160).
     if (t.status === 'pass' && !t.artifact) return { ok: false, reason: `the test gate passed without its artifact (log ${t.log})` }
-    if (t.status === 'pass') return { ok: true, head: t.head, artifact: t.artifact }
-    if (attempt === MAX_TEST_FIXES) break
+    if (t.status === 'pass') { cleanNext = false; return { ok: true, head: t.head, artifact: t.artifact, paths: pg.paths } }
+    if (attempt === maxFixes) break
     const fix = await as(IMPL_TYPE, [
       `Mode: fix-tests. Item ${item.itemId}, branch ${item.branch}, round ${round}.`,
       `The test gate failed (log ${t.log}). Summary:\n${(t.summary ?? []).join('\n')}`,
     ].join('\n'), { schema: IMPL, label: `fix tests r${round}` })
     if (!fix || fix.blocked) return { ok: false, reason: fix?.reason ?? 'implementer gave no answer while fixing tests' }
   }
-  return { ok: false, reason: `tests still failing after ${MAX_TEST_FIXES} fix attempts` }
+  return { ok: false, reason: maxFixes ? `tests still failing after ${maxFixes} fix attempts` : 'the tests failed' }
 }
 
 // Paths only the owner may change, edited migrations, removed tests, build-file supply chain.
@@ -465,20 +505,32 @@ async function pathGate(previousSha) {
   return { ok: true, paths: p }
 }
 
-async function reviewRound(item, round, dimensions, mergeBase, previousSha, previous, gateArtifact) {
+// The dimensions that have reviewed the change in this run, and those the profile names for its paths now that have not.
+// Fixed (backlog #0-362): the profile's dimensions were read in round 1 only, so a migration a later fix added shipped with
+// no migration reviewer. Still open (backlog #0-376): one that has approved is asked again only
+// after an acceptance fix, so a second migration a review fix adds reaches security and general, not migration.
+const reviewedBy = () => new Set(record.rounds.flatMap((r) => r.dimensions))
+const joining = (paths) => PANEL_ON_DEMAND.filter((d) => paths.dimensions.includes(d) && !reviewedBy().has(d))
+
+// A dimension's first review is of the whole change, whatever the round (`round: 1`, as review-procedure reads it): told
+// the panel's round, one that joins late would judge the delta alone, and in round 3 only correctness and security.
+async function reviewRound(item, round, dimensions, mergeBase, previousSha, previous, gateArtifact, { note = '', recordAs = round } = {}) {
   await heartbeat()
+  const seen = reviewedBy()
   const answers = await runAll(dimensions.map((dim) => () => as(`review-${dim}`, [
     `Autopilot review. Item ${item.itemId} ("${item.title}"), branch ${item.branch}.`,
-    `mergeBase: ${mergeBase}. round: ${round}.`,
-    round > 1 ? `previousRoundSha: ${previousSha}. Your blocking findings of the previous round: ${JSON.stringify(previous[dim] ?? [])}` : '',
+    `mergeBase: ${mergeBase}. round: ${seen.has(dim) ? round : 1}.`,
+    seen.has(dim) ? `previousRoundSha: ${previousSha}. Your blocking findings of the previous round: ${JSON.stringify(previous[dim] ?? [])}` : '',
     // The gate's artifact, not only its verdict (backlog #0-160): tests, coverage and dependency tree of this HEAD.
     `The test gate passed (the profile's build of the affected modules, its tests and coverage check). Its artifact: ${gateArtifact} — read it, check its head equals \`git rev-parse HEAD\`, and use its numbers and dependency tree instead of marking them unverified.`,
     `Acceptance criteria of the item:\n${(item.acceptanceCriteria ?? []).join('\n')}`,
+    note,
     `Answer with the verdict JSON only.`,
-  ].filter(Boolean).join('\n'), { schema: VERDICT, label: `${dim} r${round}` })))
-  // The dimension of each verdict is the one we asked for (by position), never what the reviewer wrote.
-  const verdicts = answers.map((v, i) => (v && v.dimension === dimensions[i] ? v : null))
-  record.rounds.push({ round, dimensions, verdicts })
+  ].filter(Boolean).join('\n'), { schema: VERDICT, label: `${dim} r${recordAs}` })))
+  // The dimension of each verdict is the one we asked for (by position), never what the reviewer wrote; its round is the
+  // panel's: one that joined late was told round 1, and the pull request would show its verdict as the first commit's.
+  const verdicts = answers.map((v, i) => (v && v.dimension === dimensions[i] ? { ...v, round: recordAs } : null))
+  record.rounds.push({ round: recordAs, dimensions, verdicts })
   return verdicts
 }
 
@@ -486,7 +538,9 @@ async function reviewRound(item, round, dimensions, mergeBase, previousSha, prev
 // `unverified` lists of each dimension's latest verdict (a dimension not asked again in a later round keeps its
 // last word), deduplicated; the verifier gets only them, the commit and the gate's artifact — never the diff —
 // and may fetch from an allow-list only (webfetch-allowlist.sh, ADR-0037). An answer missing for a claim, or a
-// verified/refuted one without its source and quote, counts as unverifiable (fail closed).
+// verified/refuted one without its source and quote, counts as unverifiable (fail closed). A verifier that answers none
+// of the claims stops the item, as one that gives no answer does (backlog #0-370): since #0-367 an unverifiable claim ships
+// as the owner's decision, so a broken verifier turned every claim of every run into one and was never seen as broken.
 function openClaims() {
   const last = {}
   for (const r of record.rounds) for (const v of r.verdicts) if (v) last[v.dimension] = v
@@ -499,6 +553,12 @@ function openClaims() {
       if (claims.has(key)) claims.get(key).dimensions.push(v.dimension)
       else claims.set(key, { claim, dimensions: [v.dimension] })
     }
+  }
+  // A claim the claim-settling round was given and did not settle stays open, whatever a later verdict of its
+  // dimension says (backlog #0-415 AC2): a dimension that dropped it without a test named settles nothing.
+  for (const c of record.carried) {
+    const key = claimKey(c.claim)
+    if (!claims.has(key)) claims.set(key, { claim: c.claim, dimensions: [...c.dimensions] })
   }
   return [...claims.values()]
 }
@@ -527,6 +587,7 @@ async function verifyClaims(item, round, head, artifact) {
   ].join('\n'), { schema: VERIFICATION, label: `verify r${round}` })
   if (!answer) return { ok: false, reason: 'verifier gave no answer' }
   const byIndex = new Map(answer.items.map((a) => [a.index, a]))
+  if (!claims.some((_, index) => byIndex.has(index))) return { ok: false, reason: `the verifier answered none of the ${claims.length} claims` }
   const items = claims.map((c, index) => {
     const a = byIndex.get(index)
     const sourced = Boolean(a?.source && a?.quote)
@@ -556,8 +617,119 @@ const unsettledClaims = (items) => items.filter((i) => i.verdict === 'unverifiab
 // word of every dimension, so the last one holds every claim still open at the head that ships, and a claim it settled
 // or a reviewer dropped leaves the decision (review round 1 of #0-367: an earlier round's claim stayed listed).
 
+// The claim-settling round (backlog #0-415, ADR-0037 amended): before a claim the verifier could not settle ships as
+// the owner's decision, the implementer tries once to settle it by a new test the gate runs. Run once per item, after
+// the panel approved (in any round, outside the limit of three), never after an acceptance fix; its delta is judged by
+// the dimensions that raised the claims, plus security and general, under the round-3 rules, with no fix after it.
+// A claim is settled only when the implementer named a test for its id, every dimension that raised it left it out of
+// its `unverified`, and none of them added a claim (a reworded one cannot be told from a new one). Never worse than
+// today: a delta that is not only new test code, a red gate, a blocking finding, NEEDS_HUMAN, an upheld dispute, an
+// invalid verdict, a verifier with no answer, or an implementer with none, a malformed one or a stop, takes the branch
+// back to `head` (rewind-branch.sh) and the claims ship as before the round. A refuted claim stops the item, and a path
+// gate that needs the owner (a human-owned path, a deleted test, the build's configuration) stops it as needs-human, as
+// every other gate's does: a guard crossed is the owner's to see, not a round to drop quietly (review round 1 of
+// #0-415 part b2, security). Each reviewer is given the claims and the test named for each: a fresh reviewer does not
+// know the claims of its last verdict, and one that is not shown them cannot keep them listed, so a claim would settle
+// on the implementer's word alone (review round 1 of part b2, architecture arc-5e1c).
+// Answers { ok, gate? } (gate: the new HEAD's, when the round settled anything), or { ok: false, reason, needsHuman? }.
+const SETTLE_NOTE = [
+  'This is the claim-settling round (backlog #0-415): the delta should only add test classes, to show claims the verifier could not settle.',
+  'Block a new test class that has the fully qualified name of a main class (it would shadow it on the test classpath),',
+  'one that registers a component the existing tests would pick up (a configuration or component class), or any change to what the existing tests check.',
+  'The claims this round tries to settle follow, each with the dimensions that raised it and the test the implementer named for it (or its reason).',
+  'For each claim your dimension raised, repeat its `claim` text word for word in `unverified` unless a test of this delta shows it; list no claim you did not raise.',
+].join(' ')
+// Free text of the implementer's, bounded before it reaches the record, the shipper's prompt and the PR's body (review
+// round 1 of part b2, security SEC-21).
+const SETTLE_TEXT_MAX = 300
+async function settleRound(item, head, mergeBase) {
+  const claims = record.unsettled
+  if (!claims.length) return { ok: true }
+  const before = { rounds: record.rounds.length, tests: record.tests.length, verification: record.verification.length,
+    nonBlocking: record.nonBlocking.length, unsettled: claims }
+  const given = claims.map((c) => c.id)
+  const undo = () => {
+    record.rounds.length = before.rounds; record.tests.length = before.tests
+    record.verification.length = before.verification; record.nonBlocking.length = before.nonBlocking
+    record.unsettled = before.unsettled; record.settled = []; record.carried = []
+  }
+  const reset = async (why) => {
+    const back = await ops('rewind-branch.sh', [head], REWIND, 'rewind the claim-settling round')
+    if (!back || back.ok !== true || back.head !== head) {
+      return { ok: false, reason: `the claim-settling round failed (${why}) and rewind-branch.sh did not take the branch back to ${head}: ${String(failureOf(back) ?? 'no answer').slice(0, 300)}` }
+    }
+    undo()
+    record.settle = { outcome: 'reset', reason: String(why).slice(0, 500), claims: given, dropped: back.dropped ?? [] }
+    cleanNext = true
+    return { ok: true }
+  }
+  await enterPhase('Settle')
+  const ans = await as(IMPL_TYPE, [
+    `Mode: settle-claims. Item ${item.itemId}, branch ${item.branch}, head ${head}.`,
+    'The verifier could not settle these claims of the review panel. For each, by its id, add a new test class under the',
+    "profile's test paths that shows the claimed behaviour and passes, or leave it with a reason. Add nothing else: no main",
+    'code, no change to an existing test, no resource, and leave the task record (`.ai/work/`) as it is: the round records',
+    'itself, and a delta that is not only new tests is taken back. Never reword a claim.',
+    JSON.stringify(claims.map((c) => ({ id: c.id, claim: c.claim }))),
+  ].join('\n'), { schema: SETTLE, label: 'settle claims' })
+  if (!ans) return reset('the implementer gave no answer')
+  if (ans.blocked) return reset(`the implementer stopped: ${String(ans.reason ?? 'no reason')}`)
+  if (!Array.isArray(ans.claims)) return reset('the implementer named no claims')
+  const named = new Map(ans.claims
+    .filter((c) => c && given.includes(c.id) && typeof c.test === 'string' && c.test.trim())
+    .map((c) => [c.id, c.test.trim().slice(0, SETTLE_TEXT_MAX)]))
+  const reasonOf = (id) => String(ans.claims.find((x) => x?.id === id)?.reason ?? 'no test named').slice(0, SETTLE_TEXT_MAX)
+  const gate = await testGate(item, 'settle', head, { maxFixes: 0 })
+  if (!gate.ok && gate.needsHuman) return { ok: false, needsHuman: true, reason: `the claim-settling round: ${gate.reason}` }
+  if (!gate.ok) return reset(`the test gate: ${gate.reason}`)
+  if (gate.head === head) {
+    undo()
+    record.settle = { outcome: 'none', reason: 'the implementer committed no test', claims: given }
+    return { ok: true }
+  }
+  const outside = gate.paths.deltaOutsideTests
+  if (!Array.isArray(outside)) return reset('changed-paths.sh did not say which files of the delta are new tests')
+  if (outside.length) return reset(`the delta is not only new test code: ${outside.slice(0, 10).join(', ')}`)
+  const panel = [...new Set([...claims.flatMap((c) => c.dimensions), 'security', 'general'])]
+  const lastOf = (dim) => {
+    let v = null
+    for (const r of record.rounds) for (const x of r.verdicts) if (x && x.dimension === dim) v = x
+    return v
+  }
+  const priorKeys = Object.fromEntries(panel.map((d) => [d, new Set((lastOf(d)?.unverified ?? []).map(claimKey))]))
+  const shown = claims.map((c) => ({ id: c.id, claim: c.claim, raisedBy: c.dimensions,
+    ...(named.has(c.id) ? { test: named.get(c.id) } : { test: null, reason: reasonOf(c.id) }) }))
+  const note = `${SETTLE_NOTE}\n${JSON.stringify(shown)}`
+  const verdicts = await reviewRound(item, 3, panel, mergeBase, head, {}, gate.artifact, { note, recordAs: 'settle' })
+  if (verdicts.some((v) => !valid(v))) return reset('a reviewer of the round returned no valid verdict')
+  if (verdicts.some((v) => v.verdict === 'NEEDS_HUMAN')) return reset('a reviewer of the round answered NEEDS_HUMAN')
+  if (verdicts.some((v) => v.upheldDisputes.length)) return reset('a reviewer of the round upheld a dispute')
+  if (verdicts.some((v) => v.verdict === 'CHANGES_REQUESTED' || v.blocking.length)) {
+    return reset(`a blocking finding on the round's delta: ${verdicts.flatMap((v) => v.blocking.map((f) => f.id)).join(', ')}`)
+  }
+  const byDim = Object.fromEntries(verdicts.map((v) => [v.dimension, v]))
+  const addedAny = (d) => (byDim[d]?.unverified ?? []).some((c) => !priorKeys[d].has(claimKey(c)))
+  const stillListed = (c, d) => (byDim[d]?.unverified ?? []).some((x) => claimKey(x) === claimKey(c.claim))
+  const settled = claims.filter((c) => named.has(c.id) && c.dimensions.every((d) => !stillListed(c, d) && !addedAny(d)))
+  record.settled = settled.map((c) => ({ id: c.id, test: named.get(c.id) }))
+  record.carried = claims.filter((c) => !settled.includes(c)).map((c) => ({ id: c.id, claim: c.claim, dimensions: c.dimensions }))
+  const ver = await verifyClaims(item, 'settle', gate.head, gate.artifact)
+  if (!ver.ok) return reset(`the verifier: ${ver.reason}`)
+  const refuted = refutedFindings(ver.items)
+  if (refuted.length) return { ok: false, reason: `the verifier refuted a claim in the claim-settling round: ${refuted.map((f) => f.issue).join(' | ').slice(0, 900)}` }
+  verdicts.forEach((v) => {
+    record.nonBlocking.push(...(v.nonBlocking ?? []).map((f) => ({ dimension: v.dimension, ...f })))
+    record.nonBlocking.push(...(v.outOfScope ?? []).map((o) => ({ dimension: v.dimension, outOfScope: o })))
+  })
+  record.unsettled = unsettledClaims(ver.items)
+  record.settle = { outcome: 'settled', claims: given, settled: record.settled,
+    left: record.carried.map((c) => ({ id: c.id, why: named.has(c.id) ? 'a dimension still listed it, or added a claim' : reasonOf(c.id) })),
+    head: gate.head }
+  return { ok: true, gate }
+}
+
 // What the run holds, for its error boundary (backlog #0-213):
-// - `lock`: from the preflight that took `.ai/runs/LOCK` until a `state.sh` call releases it (release() below);
+// - `lock`: from the preflight that took the lock (`.git/autopilot/LOCK`) until a `state.sh` call releases it (release() below);
 // - `item`: what stopItem stops once the item has started, `{ itemId, id }` after start-item.sh or resume-item.sh, the
 //   picker's whole answer once its branch is recorded in the lock (`state.sh branch`: until then the shipper may not
 //   push it, so no draft PR).
@@ -566,6 +738,8 @@ const held = { lock: false, item: null }
 // The implementer's agent type, set by the run once it knows the item's complexity; read by the fix rounds above. Out
 // of main() (backlog #0-213), whose own declarations those functions cannot see.
 let IMPL_TYPE = 'implementer'
+// The next test gate builds clean (run-tests.sh --clean): set by a rewind of the claim-settling round, cleared by a pass.
+let cleanNext = false
 
 // Every `state.sh unlock` and `record` releases the lock (record ends the item). Marked released even when the call
 // fails: it was tried once, as before #0-213; the error boundary must not try it again on a lock this run may no longer
@@ -594,7 +768,7 @@ async function attempt(label, step) {
 
 // The run's error boundary (backlog #0-213). Fixed: #0-206 turned an agent call that throws into the `null` its caller
 // stops on, but an exception of this script's own code (a field read off an answer the schema let through, q() refusing
-// an argument, a helper's error) still ended the workflow with `.ai/runs/LOCK` held, no state and no notification: in a
+// an argument, a helper's error) still ended the workflow with the lock (`.git/autopilot/LOCK`) held, no state and no notification: in a
 // continuous session (ADR-0066) the factory would stand with no one told, and the next run refused (a lock held). Here
 // it ends as any stop does, by what the run holds, as seed-bugs.js's finish() does (#0-176):
 // - the lock: stopItem, with the item when one has started (a draft PR once its branch is recorded), else unlock and
@@ -661,6 +835,7 @@ async function main() {
   base.sha = pre.baseSha
   // Backlog #0-348: the shipper takes the branch and the labels from here, so a run without them ships nothing.
   // The roles the shipper sets (shipper.md), each a non-empty name; _config.sh checks the same on the configuration.
+  // The same five as gh_labels_load in plugins/autopilot/hooks/_lib.sh, the hook's allow-list: change both (#0-372).
   const SHIPPER_ROLES = ['autopilot', 'shadow', 'blocked', 'riskHigh', 'needsDecision']
   const labels = pre.labels && typeof pre.labels === 'object' ? pre.labels : {}
   if (typeof pre.baseBranch !== 'string' || !/^(?![-/])(?!.*\.\.)[A-Za-z0-9._\/-]+$/.test(pre.baseBranch)
@@ -693,7 +868,12 @@ async function main() {
   let item
   let next = null
   let resumeId = null            // on resume, the item the owner's branch names (backlog #0-215)
+  let onBase = null              // the item's risk and complexity on the base commit, from the same script
+  let touchedModules = null      // the item's Touches on the base commit: next-item.sh's, or resume-item.sh's on a resume
   let plannedModules = null      // the architect's prediction of the modules the change reaches
+  // Touches, plan and diff, compared at the commit a gate passed: information for the PR and the audit, never a gate.
+  // Without paths no gate has passed: `not-measured`, with the predictions known by then.
+  const measureScope = (paths = null) => { record.scope = scopeOf(touchedModules, plannedModules, paths?.areas) }
   await enterPhase('Pick')
   // Backlog #0-326: after the owner merged the last PR, its branch goes (cleanup-merged.sh: only a MERGED PR's item
   // branch, only when the PR holds its commits), on the fast-forwarded main the preflight left, once every argument is
@@ -731,6 +911,9 @@ async function main() {
       return notStarted([`${next.reason ?? 'nothing can start'}${skipped ? ` (${skipped})` : ''}`], 'NOTHING_TO_DO')
     }
     if (!/^#0-\d+$/.test(next.item)) return pickRefused([`next-item returned a malformed item: ${String(next.item).slice(0, 40)}`])
+    touchedModules = next.modules ?? null
+    measureScope()
+    onBase = next
     if (!PREFIX.test(String(next.branchPrefix ?? ''))) return pickRefused([`next-item returned no branch prefix for ${next.item}: ${String(next.branchPrefix).slice(0, 40)}`])
     // Backlog #0-329: a High bug comes before the approved queue; the record says so (the PR's "Picked:", the audit).
     record.source = next.source === 'queue' ? `queue row ${next.position}`
@@ -750,7 +933,7 @@ async function main() {
     }
     // The switch to the owner's branch is code (backlog #0-215), as the start of an item is (#0-209): the picker's Bash is
     // read-only (readonly-bash.sh --picker). Fixed: the picker ran `git switch <branch>` itself, so its session held the
-    // autopilot's git write rules (`git switch *` matches `-c` too), and no guard could tell the owner's branch from
+    // autopilot's git write rules (`git switch *`, until #0-391, matches `-c` too), and no guard could tell the owner's branch from
     // another item's. A refusal changes nothing (the tree stays on main) and stops the item at `pick`, recorded and
     // notified, as a picker that failed; the item is the one the branch names.
     resumeId = (ITEM_BRANCH.exec(String(params.branch)) ?? [])[1]
@@ -764,6 +947,15 @@ async function main() {
       return stopItem({ itemId: `#${resumeId}`, id: resumeId }, `could not resume #${resumeId} on ${params.branch}: ${String(why ?? 'no answer').slice(0, 300)}`)
     }
     held.item = { itemId: `#${resumeId}`, id: resumeId }
+    // Unread, it is said and the run goes on: scope is a measurement (backlog #0-226).
+    touchedModules = resumed.modules ?? null
+    measureScope()
+    // An item that is not `ready` on the base commit is high risk too: next-item.sh, which refuses it, does not run here,
+    // and the picker's word alone must not open the way to an auto-merge (SF-2026-05).
+    onBase = resumed.autopilot === 'ready' ? resumed : { ...resumed, risk: null }
+    record.source = 'resumed'
+    record.resumed = { plan: 'skipped', touchesUnread: touchedModules ? null : (resumed.touchesUnread ?? 'resume-item.sh gave no modules') }
+    if (!touchedModules) log(`the scope of #${resumeId} is not measured: ${record.resumed.touchesUnread}`)
     item = await as('picker', [
       `Resume mode: the workflow switched to the existing branch ${params.branch} (resume-item.sh); do not switch or create a branch. Item #${resumeId}.`,
       `Validate the item exactly as in "Check the item" except the lock check (its own draft PR may be open), and answer the same JSON with that branch.`,
@@ -847,9 +1039,10 @@ async function main() {
   held.item = item
   record.item = item.itemId
   // Complexity: low → the lighter implementer (same definition, Sonnet); anything else, or missing → Opus.
-  // Read from the base commit by next-item.sh when it chose the item; the picker's copy only on resume.
+  // Both copies must say low: the base commit's (next-item.sh, or resume-item.sh on a resume) and the picker's. Fixed
+  // (backlog #0-226): on a resume the picker's alone decided. A field resume-item.sh could not read is not low.
   const isLow = (v) => String(v ?? '').trim().toLowerCase() === 'low'
-  IMPL_TYPE = (next ? isLow(next.complexity) && isLow(item.complexity) : isLow(item.complexity)) ? 'implementer-light' : 'implementer'
+  IMPL_TYPE = isLow(onBase?.complexity) && isLow(item.complexity) ? 'implementer-light' : 'implementer'
   record.implementer = IMPL_TYPE
 
   if (!params.branch) {
@@ -863,6 +1056,7 @@ async function main() {
     record.adrs = plan.adrs ?? []
     record.plannedRules = (plan.rules ?? []).map((r) => r.id).filter(Boolean)
     plannedModules = plan.modules ?? null
+    measureScope()
 
     await enterPhase('Implement')
     const impl = await as(IMPL_TYPE, [
@@ -904,28 +1098,24 @@ async function main() {
   let mergeBase = null
   let dimensions = null
   let approved = false
-  let lastPaths = null          // the path gate's view of the last reviewed HEAD
   let lastGate = null           // the test gate of the last reviewed HEAD (its artifact goes to acceptance)
 
   for (let round = 1; round <= MAX_ROUNDS; round++) {
-    // Path gate first: a plugin or build change on the branch must be flagged before the gate's build runs it.
-    const pg = await pathGate(previousSha)
-    if (!pg.ok) return stopItem(item, pg.reason, pg.needsHuman ? 'needs-human' : 'blocked')
-    const gate = await testGate(item, round)
-    if (!gate.ok) return stopItem(item, gate.reason)
-    mergeBase = pg.paths.mergeBase
-    lastPaths = pg.paths
-    const head = pg.paths.head
+    const gate = await testGate(item, round, previousSha)
+    if (!gate.ok) return stopItem(item, gate.reason, gate.needsHuman ? 'needs-human' : 'blocked')
+    mergeBase = gate.paths.mergeBase
+    measureScope(gate.paths)
+    const head = gate.head
 
     if (round === 1) {
       dimensions = [...PANEL_ALWAYS]
-      // The profile's, in the panel's order (backlog #0-345: the workflow read the first profile's fields by name).
-      for (const d of PANEL_ON_DEMAND) if (pg.paths.dimensions.includes(d)) dimensions.push(d)
       if (params.localReview) {
         record.local = await ops('local-review.sh', [item.id, base.ref], LOCAL_REVIEW, 'local second opinion')
       }
     }
 
+    // The profile's, in the panel's order (backlog #0-345: the workflow read the first profile's fields by name).
+    dimensions.push(...joining(gate.paths))
     lastHead = head
     lastGate = gate
     const verdicts = await reviewRound(item, round, dimensions, mergeBase, previousSha, previous, gate.artifact)
@@ -949,8 +1139,12 @@ async function main() {
       if (!ver.ok) return stopItem(item, ver.reason)
       refuted = refutedFindings(ver.items)
       if (!refuted.length) {
-        // An unsettled claim no longer stops the item: it goes to the PR as the owner's decision (#0-367).
+        // An unsettled claim no longer stops the item: it goes to the PR as the owner's decision (#0-367), once the
+        // claim-settling round has tried to settle it by a test (backlog #0-415).
         record.unsettled = unsettledClaims(ver.items)
+        const settledRound = await settleRound(item, head, mergeBase)
+        if (!settledRound.ok) return stopItem(item, settledRound.reason, settledRound.needsHuman ? 'needs-human' : 'blocked')
+        if (settledRound.gate) { lastHead = settledRound.gate.head; lastGate = settledRound.gate; measureScope(settledRound.gate.paths) }
         approved = true; break
       }
       // A refuted claim blocks like a blocking finding; the dimensions that raised it review the fix.
@@ -994,15 +1188,13 @@ async function main() {
       `Unmet criteria: ${JSON.stringify(acc.criteria.filter((c) => !c.met))}`,
     ].join('\n'), { schema: IMPL, label: 'fix acceptance' })
     if (!fix || fix.blocked) return stopItem(item, fix?.reason ?? 'implementer gave no answer to the acceptance review')
-    const pg = await pathGate(lastHead)
-    if (!pg.ok) return stopItem(item, pg.reason, pg.needsHuman ? 'needs-human' : 'blocked')
-    lastPaths = pg.paths
-    const gate = await testGate(item, 'acc')
-    if (!gate.ok) return stopItem(item, gate.reason)
-    // The fix changed code after the panel approved: every reviewer of round 1 sees that delta once,
-    // under round-3 rules (only correctness and security can still block).
-    const round1 = record.rounds[0]?.verdicts?.map((v) => v.dimension) ?? PANEL_ALWAYS
-    const delta = await reviewRound(item, 3, round1, mergeBase, lastHead, {}, gate.artifact)
+    const gate = await testGate(item, 'acc', lastHead)
+    if (!gate.ok) return stopItem(item, gate.reason, gate.needsHuman ? 'needs-human' : 'blocked')
+    measureScope(gate.paths)
+    // The fix changed code after the panel approved: every dimension that reviewed the change sees that delta once,
+    // under round-3 rules (only correctness and security can still block), and one the fix brings in joins them.
+    const panel = [...reviewedBy(), ...joining(gate.paths)]
+    const delta = await reviewRound(item, 3, panel, mergeBase, lastHead, {}, gate.artifact)
     lastGate = gate
     if (delta.some((v) => !valid(v) || v.verdict !== 'APPROVE')) return stopItem(item, 'the acceptance fix did not pass a final review round')
     // No fix round is left: a refuted claim stops the item, an unsettled one goes to the PR's decision (#0-367).
@@ -1015,11 +1207,9 @@ async function main() {
   }
   record.acceptance = acc
 
-  // Touches, plan and diff, compared: information for the PR and the audit, never a gate.
-  record.scope = scopeOf(next?.modules, plannedModules, lastPaths?.areas)
-
-  // Anything but an explicit "low" — in the backlog on main (next-item.sh) and in the picker's answer — is high.
-  const riskHigh = !isLow(item.risk) || (next !== null && !isLow(next.risk))
+  // Anything but an explicit "low" is high: in the backlog on main (next-item.sh; resume-item.sh on a resume, backlog
+  // #0-226) and in the picker's answer.
+  const riskHigh = !isLow(item.risk) || !isLow(onBase?.risk)
   if (acc.verdict === 'NEEDS_HUMAN' && !riskHigh) return stopItem(item, `acceptance NEEDS_HUMAN: ${acc.reason}`, 'needs-human')
   // Backlog #0-227 (the owner's option B): a risk-high item's acceptance NEEDS_HUMAN still ships, as before (the owner
   // merges every risk-high PR), but as a decision, not a review: since #0-220 such a NEEDS_HUMAN names a real question

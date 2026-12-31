@@ -9,7 +9,8 @@
     "name",
     "description",
     "scripts",
-    "dimensions"
+    "dimensions",
+    "testPaths"
   ],
   "properties": {
     "name": {
@@ -59,10 +60,25 @@
       },
       "description": "The review dimensions the paths script may name beyond the panel's five; each must be one the workflow runs a reviewer for (PANEL_ON_DEMAND in plugins/autopilot/workflows/backlog-autopilot.js)."
     },
+    "testPaths": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The paths of the profile's test code, as one POSIX extended regular expression matched against a changed file's path from the repository's root (grep -E): code only, not the test resources that decide which tests run; anchored at a module's root, since a directory of that name under a module's main sources is compiled into what ships. The claim-settling round of the workflow may only add regular files it matches (backlog #0-415): changed-paths.sh, given a previous commit, lists every other file of the delta, changed, deleted, added elsewhere or added as a symlink or a gitlink, as deltaOutsideTests. A new file it matches can still change what the existing tests check (a class shadowing a main class, a component the existing tests pick up): the round's review refuses those, as no path can tell them. A branch that changes it changes the plugin, a protected path, which stops the run before the pattern counts. Required: a profile without it would let that round change anything."
+    },
+    "stackWords": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "The words of this stack, as regular expressions (Ruby's, matched in any case unless a part is wrapped in (?-i:...)), that no text of the plugin's core may hold: read by plugins/autopilot/checks/check-plugin-neutral.rb (backlog #0-372 AC5), so a new profile brings its own and the check holds none.",
+      "minItems": 1
+    },
     "hooks": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The profile's guards, files of its hooks/ directory, by the kind of call plugins/autopilot/hooks/profile-hook.sh runs them for (backlog #0-346 AC5): each gets the call on stdin and refuses it with exit 2. Checked by .github/scripts/check-hook-entries.rb (each a file there, executable, with a row in test-hooks.sh's PROFILE_FAILS_CLOSED; every file there named).",
+      "description": "The profile's guards, files of its hooks/ directory, by the kind of call plugins/autopilot/hooks/profile-hook.sh runs them for (backlog #0-346 AC5): each gets the call on stdin and refuses it with exit 2. Checked by plugins/autopilot/checks/check-hook-entries.rb (each a file there, executable, with a row in test-hooks.sh's PROFILE_FAILS_CLOSED; every file there named).",
       "properties": {
         "Bash": {
           "type": "array",

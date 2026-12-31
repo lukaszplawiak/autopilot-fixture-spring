@@ -1,14 +1,16 @@
 # Review rules common to every dimension
 
 Owned by the maintainer. Agents read this file and never edit it. Every reviewer reads this file and
-the file of its own dimension (the product's, in `.ai/rules/review/`), no other review rule file — except `factory.md`, which
+the file of its own dimension (the product's, in `.ai/rules/review/`), no other review rule file — except the product's
+`.ai/rules/review/_calibration.md` when there is one ("Calibration" below), and `factory.md`, which
 `review-security` and `review-architecture` also read when the diff touches a path of the Owner-only list
 of `.ai/rules/protected-paths.md`: its `FAC-S` rules are security's, its `FAC-A` rules architecture's
 (backlog #0-161). This file and `factory.md` are the plugin's core, `plugins/autopilot/rules/review/` (#0-348 step
 4c.2), and speak in general words (a customer, the operator, a message): the product's `CLAUDE.md` says what each is
-there. Every reviewer reads them as they are on main (`git show refs/remotes/origin/main:<path>`, the full name: a
-local branch or tag called `origin/main` would win over the short one; this file and `factory.md` under
-`.ai/rules/review/` when main does not have them in the plugin yet, until step 8; neither readable is no rules), not
+there. Every reviewer reads them as they are on the base branch (`git show refs/remotes/origin/HEAD:<path>`, the full
+name: a local branch or tag called `origin/HEAD` would win over the short one; backlog #0-372 AC6; this file and
+`factory.md` under `.ai/rules/review/` when the base branch does not have them in the plugin yet, until step 8;
+neither readable is no rules), not
 from the branch under review,
 which must not set the rules it is judged by; one it cannot read leaves it without rules, and its answer is then
 `NEEDS_HUMAN` (backlog #0-165).
@@ -21,7 +23,7 @@ which must not set the rules it is judged by; one it cannot read leaves it witho
 | architecture | `review-architecture` | `architecture.md` — boundaries, decided patterns, ADRs; `factory.md` (`FAC-A`) when the diff touches an Owner-only path | always |
 | security | `review-security` | `security.md` — data isolation between customers, auth, secrets, injection; `factory.md` (`FAC-S`) when the diff touches an Owner-only path | always |
 | performance | `review-performance` | `performance.md` — hot paths, queries, message consumers, memory | always (may answer "not performance-sensitive") |
-| migration | `review-migration` | `migration.md` — database migrations | the stack's profile names this dimension, and the diff touches what its `paths.sh` matches for it (migrations, entities) |
+| migration | `review-migration` | `migration.md` — database migrations | the stack's profile names this dimension, and the diff touches what its `paths.sh` matches for it (migrations, entities, enums) |
 | k8s | `review-k8s` | `k8s.md` — container images, deployment manifests, build files | the stack's profile names this dimension, and the diff touches what its `paths.sh` matches for it |
 | docs | `review-docs` | `docs.md` — documentation tells the truth about the code | autopilot: always; manual `/autopilot:review`: only when asked (`6`) |
 
@@ -164,11 +166,9 @@ In both review rounds of backlog #0-60, three of four reviewers reported runs of
 
 ## Calibration
 
-Project-specific adjustments that apply to every dimension. Added only by `/autopilot:apply-audit` from an
-accepted audit recommendation (id in parentheses).
-- A claim the repository or the gate settles is not `unverified` (R-2026-12-08-02). What a tracked manifest,
-  overlay or config file holds is read with `git grep` and cited as `file:line`: an overlay's patch is the
-  render's input, and CI renders it. A CI result on an "Enforced by" rule is neither a finding nor
-  `unverified`. Outside k8s, what the manifests render is one `outOfScope` line. A library's or framework's
-  runtime behaviour stays `unverified`, as "Your limits" says, even when a test of the change asserts it: the
-  verifier, or the owner, settles it, not the branch's own test. (R-2026-12-08-02, modified)
+A product's adjustments that apply to every dimension are the product's, not this file's: they are in its
+`.ai/rules/review/_calibration.md`, read from the base branch as a dimension's file is, when the base has one, and
+added there only by `/autopilot:apply-audit` from an accepted audit recommendation (id in parentheses). This file is
+the plugin's core, the same for every product, and a product runs a pinned copy of it whose check fails on any change
+(backlog #0-351 AC5, where the one line this section held moved to). A dimension's own adjustments
+stay in the `## Calibration` section of its file.

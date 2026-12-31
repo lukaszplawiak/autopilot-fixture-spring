@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================
 # Tests for the hooks in plugins/autopilot/hooks/. Each case feeds a tool call as JSON on stdin and checks the exit
-# code: 0 = allowed, 2 = blocked. Runs in a temporary git repository for the path-based hooks.
+# code: 0 = allowed, 2 = blocked. Runs in a temporary git repository for the path-based hooks, against a product of
+# its own (fixture_config, fixture_protected_list): it reads no file outside the plugin, so it runs the same in the
+# product it is made in, in a copy of the plugin, and in the plugin's own repository (backlog #0-351 AC7).
 #
-# Run: plugins/autopilot/hooks/test-hooks.sh   (also run by .github/workflows/factory-guards.yml)
+# Run: plugins/autopilot/hooks/test-hooks.sh   (profitbuild/factory's CI runs it through ../tests/run.sh)
 # ============================================================
 # The cases hand the hooks a command's text: `$` and backticks in single quotes are literal on purpose, the
 # hooks must see them unexpanded (backlog #0-149).
@@ -21,9 +23,16 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 failures=0
 
-bash_call() { printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"; }
+# The product these cases run against (fixture_config, fixture_protected_list), shared with the plugin's other tests.
+# shellcheck source=../tests/_product.sh
+. "$HOOKS/../tests/_product.sh" || { echo "::error::cannot load the tests' product"; exit 1; }
+
+bash_call() { printf '{"tool_name":"Bash","session_id":"test-session-1","tool_input":{"command":%s}}' "$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"; }
+# The session the calls above name (backlog #0-353): plugin_hooks_live accepts a record only for its own session, and
+# these tests run inside a Claude Code session whose own id must not reach them.
+export CLAUDE_CODE_SESSION_ID=test-session-1
 # run_call <agent_id> <tool_use_id> <command> — a Bash call of a factory-ops run, as its hooks see it (backlog #0-169).
-run_call() { jq -cn --arg a "$1" --arg t "$2" --arg c "$3" '{agent_type: "factory-ops", agent_id: $a, tool_use_id: $t, tool_name: "Bash", tool_input: {command: $c}}'; }
+run_call() { jq -cn --arg a "$1" --arg t "$2" --arg c "$3" '{agent_type: "factory-ops", agent_id: $a, tool_use_id: $t, session_id: "test-session-1", tool_name: "Bash", tool_input: {command: $c}}'; }
 file_call() { printf '{"tool_name":"%s","tool_input":{"file_path":"%s"}}' "$1" "$2"; }
 
 # expect <0|2> <name> <hook and args...> -- <json>
@@ -49,7 +58,7 @@ expect() {
     echo "create table a();" > svc/src/main/resources/db/migration/V1__a.sql
     # The product's configuration on main: the hooks read baseBranch, verifierDomains and the profile from the base
     # (base_config, backlog #0-346 step 4a.2b).
-    mkdir -p .factory && cp "$HOOKS/../../../.factory/autopilot.json" .factory/
+    mkdir -p .factory && fixture_config > .factory/autopilot.json
     # The stub secret scan at the configuration's secretScan.command (backlog #0-156): SCAN_MODE says what it answers,
     # SCAN_ARGS (if set) gets the range guard-git-push.sh gave it.
     mkdir -p .github/scripts
@@ -77,6 +86,8 @@ cfg_commit() {
 }
 cfg_commit cfg-trunk '.baseBranch = "trunk" | .verifierDomains += ["example.org/ok/"]'
 cfg_commit cfg-noprofile '.profile = "no-such-profile"'
+cfg_commit cfg-labels '.labels.autopilot = "bot pr" | .labels.blocked = "on-hold"'
+cfg_commit cfg-nolabel '.labels.shadow = ""'
 (cd "$WORK/repo" && git checkout -q -b cfg-broken main && echo '{' > .factory/autopilot.json \
     && git -c user.email=t@t -c user.name=t commit -q -am broken && git checkout -q feat/x) \
     || { echo "::error::cannot make the configuration commit cfg-broken"; exit 1; }
@@ -106,12 +117,78 @@ warn=$(cd "$WORK/repo" && file_call Edit svc/src/main/resources/db/migration/V1_
 case "$warn" in *"base refs/heads/no-such-base not found"*) echo "  ok: the missing base is named" ;;
     *) echo "::error::a base that does not exist: no warning naming it (got '$warn')"; failures=$((failures+1)) ;; esac
 
-T="$HOOKS/guard-tests.sh"
-echo "guard-tests (the core's: git's own skips)"
-expect 2 "commit --no-verify"            "$T" -- "$(bash_call 'git commit --no-verify -m x')"
-expect 2 "commit -n"                     "$T" -- "$(bash_call 'git commit -n -m x')"
-expect 0 "commit with message"           "$T" -- "$(bash_call 'git commit -m "fix(incident-service): x"')"
-expect 0 "Maven's skip is not the core's" "$T" -- "$(bash_call './mvnw verify -DskipTests')"
+C="$HOOKS/guard-commit.sh"
+echo "guard-commit (backlog #0-396: one closed form of git commit, so no spelling skips the pre-commit hook)"
+# Each committing agent's commit, as its definition's command list gives it. The index of $WORK/repo stages nothing, so
+# a commit there is a code commit (backlog #0-396 AC2); TECH stages a path under .ai/ only, as a run's technical commits do.
+TECH=(env "GIT_INDEX_FILE=$WORK/index-technical")
+(cd "$WORK/repo" && mkdir -p .ai/work/0-25 && echo x > .ai/work/0-25/progress.md \
+    && GIT_INDEX_FILE=$WORK/index-technical git read-tree HEAD \
+    && GIT_INDEX_FILE=$WORK/index-technical git add .ai/work/0-25/progress.md && rm -r .ai) \
+    || { echo "::error::cannot stage the technical commit's index"; exit 1; }
+CO='--trailer "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"'
+OK_BODY='-m "Why: the problem and its effect." -m "- what the diff does not show." --trailer "Backlog: #0-25"'
+expect 0 "the implementer's commit"      "$C" -- "$(bash_call "git commit -m \"fix(orders-service): the subject\" $OK_BODY $CO")"
+expect 0 "the shipper's commit"          "${TECH[@]}" "$C" -- "$(bash_call "git commit -m \"chore(autopilot): close backlog #0-25\" --trailer \"Backlog: #0-25\" $CO")"
+expect 0 "the architect's commit"        "${TECH[@]}" "$C" -- "$(bash_call "git commit -m \"docs(autopilot): plan backlog 0-25\" --trailer \"Backlog: #0-25\" $CO")"
+expect 0 "the start commit's form"       "${TECH[@]}" "$C" -- "$(bash_call 'git commit -m "chore(autopilot): start backlog #0-25" -m "Autopilot run 20261102-113931." --trailer "Backlog: #0-25"')"
+expect 0 "the Why: and its list in one -m" "$C" -- "$(bash_call $'git commit -m "fix: x" -m "Why: y.\n- z" --trailer "Backlog: #0-25"')"
+expect 0 "a message line that begins with --" "$C" -- "$(bash_call $'git commit -m "x" -m "Why: y\n--no-verify\n- a point" --trailer "Backlog: #0-25"')"
+expect 0 "shell characters inside the message" "$C" -- "$(bash_call "git commit -m \"it's a | b; c && d > e (f) #0-1 *\" $OK_BODY")"
+# The format (backlog #0-396 AC2): the form is right, the message is not.
+expect 2 "format: no Backlog trailer"    "$C" -- "$(bash_call 'git commit -m "fix: x" -m "Why: y." -m "- z"')"
+expect 2 "format: no Why:"               "$C" -- "$(bash_call 'git commit -m "fix: x" -m "- z" --trailer "Backlog: #0-25"')"
+expect 2 "format: a one-line Why: and no list" "$C" -- "$(bash_call 'git commit -m "fix: x" -m "Why: y." --trailer "Backlog: #0-25"')"
+expect 2 "format: (backlog #0-25) ending the subject" "$C" -- "$(bash_call "git commit -m \"fix: x (backlog #0-25)\" $OK_BODY")"
+expect 2 "format: a subject over 72 bytes" "$C" -- "$(bash_call "git commit -m \"fix: $(printf '%068d' 0)\" $OK_BODY")"
+expect 2 "format: a trailer of #0-204's"  "$C" -- "$(bash_call "git commit -m \"fix: x\" $OK_BODY --trailer \"Factory-Run: 20261102-113931\"")"
+expect 2 "format: a technical form with code staged" "$C" -- "$(bash_call 'git commit -m "chore(autopilot): close backlog #0-25" --trailer "Backlog: #0-25"')"
+expect 2 "format: a technical commit without its item" "${TECH[@]}" "$C" -- "$(bash_call 'git commit -m "docs(autopilot): plan backlog 0-25"')"
+err=$(cd "$WORK/repo" && bash_call 'git commit -m "fix: x" -m "- z" --trailer "Backlog: #0-25"' | "$C" 2>&1 >/dev/null)
+case "$err" in *'rules/commit-format.md'*'no Why: line'*) echo "  ok: the refusal names the rule and the reason" ;;
+    *) echo "::error::the refusal does not name the rule and the reason: $err"; failures=$((failures+1)) ;; esac
+# Fails closed: a plugin without the check refuses the commit.
+mkdir -p "$WORK/nocheck/hooks" && cp "$HOOKS"/*.sh "$WORK/nocheck/hooks/"
+expect 2 "format: no check-commit-message, refused" "$WORK/nocheck/hooks/guard-commit.sh" -- "$(bash_call "git commit -m \"fix: x\" $OK_BODY")"
+expect 0 "owner's session: the format is the ship step's" env -u FACTORY_SESSION "$C" -- "$(jq -cn '{permission_mode: "default", tool_name: "Bash", tool_input: {command: "git commit -m \"x\""}}')"
+# Refused: every other spelling. Those that skip the pre-commit hook, then those that hide the commit or its options.
+for c in 'git commit --no-verify -m x' 'git commit -n -m x' 'git commit -n -m "x"' 'git commit -anm x' 'git commit -nm x' \
+         'git commit --no-veri -m x' 'git commit --no-v -m "x"' 'git commit -m "x" --no-verify' 'git commit -m "x" -n' \
+         $'git commit -m "a\nb" --no-verify' $'git commit -m "a\nb" -n' 'git commit -m "x""y" -n' 'git commit -m "x"-n' \
+         'git commit -m "x" --trailer "a: b" -n' 'git commit -m "x" --trailer "a: b" -m "y"' \
+         'git status && git commit -qnm x' 'git add x && git commit -m "x"' 'git commit -m "x" && git status' \
+         'git status; git commit -nm x' 'git status | git commit -nm x' '(git commit -nm x)' $'ls\ngit commit -nm x' \
+         'timeout 9 git commit -anm x' 'env git commit -m "x"' '/usr/bin/env git commit -m "x"' 'A=1 git commit -m "x"' \
+         'sh -c "git commit -nm x"' 'stdbuf -o0 git commit -nm x' '/usr/bin/git commit -m "x"' \
+         'git -c core.hooksPath=/dev/null commit -m "x"' 'git -C . commit -m "x"' 'git --no-pager commit -nm x' \
+         'git "com"mit -nm x' 'git com\mit -nm x' $'git \\\ncommit -nm x' $'g\\\nit commit -nm x' 'git {commit,-nm,x}' \
+         'git comm?t -nm x' '/usr/bin/gi[t] commit -nm x' '$(echo git) commit -nm x' \
+         'git commit' 'git commit -m x' "git commit -m 'x'" 'git commit -m ""' 'git  commit -m "x"' 'git commit -F f' \
+         'git commit --file=f' 'git commit -C HEAD' 'git commit --amend -m "x"' 'git commit -a -m "x"' 'git commit -m "x" a.txt' \
+         'git commit -m "costs $5"' 'git commit -m "a `b`"' 'git commit -m "a \"b\""' 'git commit -m "x" > f' 'git commit -m "x" # -n'; do
+    expect 2 "refused: ${c//$'\n'/\\n}"   "$C" -- "$(bash_call "$c")"
+done
+# Not a commit: the word alone runs nothing.
+for c in 'git log --grep commit -5' 'git log --grep="git commit"' 'git show HEAD -- commit' 'git diff HEAD -- docs/commit' \
+         'git grep -n -e "git commit" -- docs' 'gh pr create --title "fix: the git commit form" --body-file f' 'ls commit' \
+         'git add src/*.java' 'git log --format=%H | head -1' './mvnw verify -DskipTests'; do
+    expect 0 "let through: $c"           "$C" -- "$(bash_call "$c")"
+done
+# The refusal gives the form, so the agent's next call is right (a refused call costs a turn, #0-207).
+err=$(cd "$WORK/repo" && bash_call 'git commit -anm x' | "$C" 2>&1 >/dev/null)
+case "$err" in *'git commit -m "<subject>"'*'--trailer "<key>: <value>"'*) echo "  ok: the refusal gives the form" ;;
+    *) echo "::error::the refusal does not give the form: $err"; failures=$((failures+1)) ;; esac
+# At the longest command the guards read (#0-416): the form, and a commit outside it, which shell_words walks.
+long_form=$(printf 'git commit -m "%s"' "$(head -c 4080 /dev/zero | tr '\0' a)")
+long_ok="git commit -m \"fix: x\" -m \"Why: $(head -c 4027 /dev/zero | tr '\0' a)\" -m \"- z\" --trailer \"Backlog: #0-25\""
+[ "${#long_ok}" -eq 4096 ] || { echo "::error::the long commit is ${#long_ok} bytes, not 4096"; failures=$((failures+1)); }
+expect 0 "the form at the bound of 4096 bytes, its message checked" "$C" -- "$(bash_call "$long_ok")"
+start=$SECONDS
+expect 2 "a commit outside it, as long"          "$C" -- "$(bash_call "git commit -n${long_form:13:4081}")"
+if [ $((SECONDS - start)) -lt 30 ]; then echo "  ok: ... in $((SECONDS - start)) s, within the entry's 30 s"
+else echo "::error::a commit of 4096 bytes took $((SECONDS - start)) s"; failures=$((failures+1)); fi
+# What guard-tests.sh, which this guard replaces, also refused: a push that skips its hooks is guard-git-push.sh's.
+expect 2 "push --no-verify is guard-git-push's"  "$HOOKS/guard-git-push.sh" -- "$(bash_call 'git push --no-verify -u origin fix/0-1-x')"
 G="$PHOOKS/guard-maven.sh"
 echo "guard-maven (the spring-boot profile's, backlog #0-346 AC5)"
 expect 0 "plain verify"                  "$G" -- "$(bash_call './mvnw -B verify -pl incident-service -am')"
@@ -179,6 +256,9 @@ printf '#!/bin/sh\nexit 0\n' > "$PL/profiles/spring-boot/hooks/pass.sh"
 profile_hooks() { jq -n --argjson h "$1" '{name: "spring-boot", description: "d", scripts: {}, dimensions: [], hooks: $h}' > "$PL/profiles/spring-boot/profile.json"; }
 profile_hooks '{"Bash": ["pass.sh"]}'
 expect 0 "a profile hook that passes"                     "$PL/hooks/profile-hook.sh" Bash -- "$(bash_call ls)"
+# A call longer than a pipe holds (64 KiB): fed through a pipe, a hook that never reads it is refused every time, not at
+# random as the short call above was (backlog #0-390).
+expect 0 "... without reading a call longer than a pipe"  "$PL/hooks/profile-hook.sh" Bash -- "$(bash_call "$(head -c 300000 /dev/zero | tr '\0' a)")"
 profile_hooks '{"Bash": ["missing.sh"]}'
 expect 2 "a profile hook that is not there"               "$PL/hooks/profile-hook.sh" Bash -- "$(bash_call ls)"
 profile_hooks '{"Bash": ["pass.sh", "crash.sh"]}'
@@ -194,32 +274,73 @@ expect 2 "no profile.json"                                "$PL/hooks/profile-hoo
 
 P="$HOOKS/guard-protected-bash.sh"
 echo "guard-protected-bash"
+# The patterns the session's settings carry (backlog #0-372 AC1), written by the plugin's own generator from the test's
+# product (backlog #0-351 AC7), so the cases below test what a session of that product runs. The product's own
+# settings are checked against the hook by its CI (check-protected-paths.sh), not here.
+GEN=$WORK/gen
+# Chained with &&, not `set -e`, which bash ignores in a subshell whose status `if !` tests: a failed `cd` would have
+# run the generator in the caller's directory, the product's root, over its real settings (the independent review).
+if ! (mkdir -p "$GEN/.factory" "$GEN/.claude" "$GEN/.ai/rules" && cd "$GEN" && git init -q -b main \
+      && fixture_config > .factory/autopilot.json && fixture_protected_list > .ai/rules/protected-paths.md \
+      && echo '{}' > .factory/settings.extra.json && echo '{}' > .claude/settings.json \
+      && "$HOOKS/../bin/autopilot-settings" >/dev/null); then
+    echo "::error::the plugin's generator could not write the test product's settings"; exit 1
+fi
+SETTINGS_FILE="$GEN/.claude/settings.autopilot.json"
+if ! FACTORY_PROTECTED_RE=$(jq -er '.env.FACTORY_PROTECTED_RE' "$SETTINGS_FILE") \
+    || ! FACTORY_PROTECTED_RUN_RE=$(jq -er '.env.FACTORY_PROTECTED_RUN_RE' "$SETTINGS_FILE") \
+    || ! FACTORY_PROTECTED_ENTRIES=$(jq -er '.env.FACTORY_PROTECTED_ENTRIES' "$SETTINGS_FILE"); then
+    echo "::error::the generator wrote the test product's settings without the protected-path patterns ($SETTINGS_FILE)"; exit 1
+fi
+export FACTORY_PROTECTED_RE FACTORY_PROTECTED_RUN_RE FACTORY_PROTECTED_ENTRIES
+expect 2 "no protected-path pattern: every command refused" env -u FACTORY_PROTECTED_RE "$P" -- "$(bash_call 'cat README.md')"
+expect 2 "an empty one: the same"                           env FACTORY_PROTECTED_RE= "$P" -- "$(bash_call 'cat README.md')"
+expect 0 "no run pattern: a wrapper write is a plain path"  env FACTORY_PROTECTED_RUN_RE= "$P" -- "$(bash_call 'cp x mvnw')"
+expect 2 "another product's wrapper"                        env FACTORY_PROTECTED_RUN_RE='(gradlew)' "$P" -- "$(bash_call 'cp x gradlew')"
+expect 0 "... run"                                          env FACTORY_PROTECTED_RUN_RE='(gradlew)' "$P" -- "$(bash_call './gradlew test')"
+expect 2 "another product's own path"                       env FACTORY_PROTECTED_RE='(config/policy(/|[[:space:];&|'"'"'"]|$))' "$P" -- "$(bash_call 'rm -rf config/policy')"
+expect 0 "... and this repository's, which it does not list" env FACTORY_PROTECTED_RE='(config/policy(/|[[:space:];&|'"'"'"]|$))' "$P" -- "$(bash_call 'cp x AGENTS.md')"
+# These cases write with `cp`, not `echo x > <path>`: every redirection to a file is refused since #0-372 AC9
+# (redirect_unsafe), whatever the path, so a redirect case would pass on a pattern that misses its entry.
+expect 2 "a protected directory itself (rm -rf plugins)"    "$P" -- "$(bash_call 'rm -rf plugins')"
+expect 0 "a POM's <plugins> in a write"                     "$P" -- "$(bash_call "sed -i 's/<plugins>/<plugins><!-- x -->/' svc/pom.xml")"
+expect 2 "a protected directory by a glob (.factory*)"      "$P" -- "$(bash_call 'git rm -r .factory*')"
+expect 2 "... in a brace list"                              "$P" -- "$(bash_call 'mkdir -p .ai/runs/x {.git/autopilot/ops-calls,y}/1')"
+expect 2 "... before a bracket glob"                        "$P" -- "$(bash_call 'rm -rf .devcontainer[ab]')"
+expect 0 "a longer name that only begins with one"          "$P" -- "$(bash_call 'touch .factoryx')"
+expect 2 "... before a redirection (.claude<)"              "$P" -- "$(bash_call 'git mv x.json .claude</dev/null')"
+expect 2 "... before an output redirection (plugins>)"      "$P" -- "$(bash_call 'git rm -r plugins>/dev/null')"
+expect 2 "... by an absolute path"                          "$P" -- "$(bash_call "rm -rf $WORK/repo/plugins/autopilot")"
+expect 2 "... with a backslash before its slash"            "$P" -- "$(bash_call 'git rm -q .githooks\/pre-push')"
+expect 2 "... the same in a move"                           "$P" -- "$(bash_call 'git mv -f x.md .ai/rules\/ready.md')"
+expect 2 "... and a run's marker directory"                 "$P" -- "$(bash_call 'mkdir -p .git/autopilot/isolation\/r1')"
+expect 0 "a POM's closing </plugins> in a write"            "$P" -- "$(bash_call "sed -i 's#</plugins>#</plugins><!-- x -->#' svc/pom.xml")"
 expect 0 "read a rule"                   "$P" -- "$(bash_call 'cat .ai/rules/review/security.md')"
 expect 0 "diff a workflow"               "$P" -- "$(bash_call 'git diff main -- .github/workflows/ci.yml')"
 expect 2 "sed -i a rule"                 "$P" -- "$(bash_call 'sed -i s/a/b/ .ai/rules/review/security.md')"
-expect 2 "redirect into settings"        "$P" -- "$(bash_call 'echo {} > .claude/settings.json')"
+expect 2 "cp into settings"        "$P" -- "$(bash_call 'cp x .claude/settings.json')"
 expect 2 "copy over an agent"            "$P" -- "$(bash_call 'cp /tmp/x .claude/agents/review-security.md')"
 expect 2 "copy over a plugin agent"      "$P" -- "$(bash_call 'cp /tmp/x plugins/autopilot/agents/review-security.md')"
 expect 2 "git checkout a workflow"       "$P" -- "$(bash_call 'git checkout HEAD~1 -- .github/workflows/ci.yml')"
 expect 2 "python writes AGENTS.md"       "$P" -- "$(bash_call 'python3 -c "open(\"AGENTS.md\",\"w\")"')"
-expect 2 "redirect into audit decisions" "$P" -- "$(bash_call 'echo accept >> .ai/audit/decisions.md')"
+expect 2 "cp into audit decisions" "$P" -- "$(bash_call 'cp x .ai/audit/decisions.md')"
 expect 0 "read audit decisions"          "$P" -- "$(bash_call 'cat .ai/audit/decisions.md')"
-expect 0 "unrelated write"               "$P" -- "$(bash_call 'echo x > /tmp/y')"
+expect 0 "unrelated write"               "$P" -- "$(bash_call 'cp x /tmp/y')"
 # Backlog #0-166 (ADR-0040): .ruby-version decides the Ruby every .rb check of CI runs on (build-config list).
-expect 2 "redirect into .ruby-version"   "$P" -- "$(bash_call 'echo 3.2.0 > .ruby-version')"
+expect 2 "cp into .ruby-version"   "$P" -- "$(bash_call 'cp x .ruby-version')"
 expect 0 "read .ruby-version"            "$P" -- "$(bash_call 'cat .ruby-version')"
 # Backlog #0-163 (ADR-0043): .node-version decides the Node of CI's JavaScript tests, likewise.
-expect 2 "redirect into .node-version"   "$P" -- "$(bash_call 'echo 22.0.0 > .node-version')"
+expect 2 "cp into .node-version"   "$P" -- "$(bash_call 'cp x .node-version')"
 expect 0 "read .node-version"            "$P" -- "$(bash_call 'cat .node-version')"
 # Backlog #0-278: .factory/adapter.json names the dispatcher's gate and trusted paths (Owner-only), the directory too.
-expect 2 "redirect into the adapter"     "$P" -- "$(bash_call 'echo {} > .factory/adapter.json')"
+expect 2 "cp into the adapter"     "$P" -- "$(bash_call 'cp x .factory/adapter.json')"
 expect 2 "remove the adapter's dir"      "$P" -- "$(bash_call 'rm -r .factory')"
 expect 0 "read the adapter"              "$P" -- "$(bash_call 'cat .factory/adapter.json')"
 # Backlog #0-344: the plugin's directory, by any spelling (review round 1: a trailing slash let `git rm -r` through).
 expect 2 "git rm the plugin's dir"       "$P" -- "$(bash_call 'git rm -r -q plugins/autopilot')"
 expect 2 "git mv the plugin's dir"       "$P" -- "$(bash_call 'git mv plugins/autopilot x')"
-expect 2 "write into the plugin"         "$P" -- "$(bash_call 'echo {} > plugins/autopilot/schemas/autopilot.schema.json')"
-expect 2 "write the plugin's marketplace" "$P" -- "$(bash_call 'echo {} > plugins/.claude-plugin/marketplace.json')"
+expect 2 "write into the plugin"         "$P" -- "$(bash_call 'cp x plugins/autopilot/schemas/autopilot.schema.json')"
+expect 2 "write the plugin's marketplace" "$P" -- "$(bash_call 'cp x plugins/.claude-plugin/marketplace.json')"
 expect 0 "a POM's <plugins> is not the plugin" "$P" -- "$(bash_call "sed -i 's/<plugins>/<plugins><!-- x -->/' svc/pom.xml")"
 # Labels (backlog #0-126): the audits count a `human:*` label as the owner's word, so an autopilot session may
 # add or remove only the shipper's own labels, on both commands that set them, in every form gh accepts.
@@ -271,21 +392,38 @@ expect 0 "a quoted glob character in a title"   "$P" -- "$(bash_call 'gh pr crea
 expect 2 "a globbed command name"               "$P" -- "$(bash_call 'g? pr edit 12 --add-label human:agree')"
 expect 2 "a bracket glob in the command name"   "$P" -- "$(bash_call '/opt/homebrew/bin/g[h] pr edit 12 --add-label human:agree')"
 expect 0 "a glob in an unrelated command"       "$P" -- "$(bash_call 'ls docs/*.md')"
-# The allow-lists are copies of the labels the shipper sets and removes: every label its definition names must be
-# allowed, and the preflight must check that each allowed one exists: it checks the labels the product's configuration
-# names (.factory/autopilot.json `labels`, backlog #0-344), so they are compared here. Read as one line, as a value can
-# wrap.
+# The allow-lists are the product's label names (backlog #0-372 AC4), read from the base's configuration: every label
+# shipper.md's examples set or remove (this repository's names) must be allowed under this repository's configuration.
+# Read as one line, as a value can wrap.
 . "$HOOKS/_lib.sh"
 shipper_text=$(tr '\n' ' ' < "$HOOKS/../agents/shipper.md")
 shipper_add=$(grep -oE -- '--(add-)?label +[a-z-]+' <<<"$shipper_text" | awk '{print $2}' | sort -u)
 shipper_remove=$(grep -oE -- '--remove-label +[a-z-]+' <<<"$shipper_text" | awk '{print $2}' | sort -u)
-preflight_labels=$(jq -r '.labels[]' "$HOOKS/../../../.factory/autopilot.json" 2>/dev/null | tr '\n' ' ')
-missing=""
-for l in $shipper_add; do case " $GH_LABELS_ALLOWED " in *" $l "*) ;; *) missing="$missing add:$l" ;; esac; done
-for l in $shipper_remove; do case " $GH_LABELS_REMOVABLE " in *" $l "*) ;; *) missing="$missing remove:$l" ;; esac; done
-for l in $GH_LABELS_ALLOWED; do case " $preflight_labels " in *" $l "*) ;; *) missing="$missing preflight:$l" ;; esac; done
-if [ -n "$shipper_add" ] && [ -n "$shipper_remove" ] && [ -z "$missing" ]; then echo "  ok: the hook's label lists match shipper.md and preflight.sh"
-else echo "::error::label lists out of step:${missing:- (no labels found in shipper.md)}"; failures=$((failures+1)); fi
+loaded=$(cd "$WORK/repo" && FACTORY_BASE_REF=refs/heads/main && export FACTORY_BASE_REF && gh_labels_load \
+    && printf '%s\n--\n%s\n' "$GH_LABELS_ALLOWED" "$GH_LABELS_REMOVABLE") || loaded=""
+allowed=${loaded%%$'\n'--$'\n'*}; removable=${loaded#*$'\n'--$'\n'}; removable=${removable%$'\n'}
+nl=$'\n'; missing=""
+for l in $shipper_add; do case "$nl$allowed$nl" in *"$nl$l$nl"*) ;; *) missing="$missing add:$l" ;; esac; done
+for l in $shipper_remove; do case "$nl$removable$nl" in *"$nl$l$nl"*) ;; *) missing="$missing remove:$l" ;; esac; done
+if [ -n "$loaded" ] && [ -n "$shipper_add" ] && [ -n "$shipper_remove" ] && [ -z "$missing" ]; then echo "  ok: the configuration's labels allow what shipper.md sets and removes"
+else echo "::error::label lists out of step:${missing:- (no labels loaded, or none found in shipper.md)}"; failures=$((failures+1)); fi
+# Another product's names (#0-372 AC4): its own are allowed, this repository's are not, and a role without a name, or
+# a base without a configuration, refuses every label command.
+LB=(env FACTORY_BASE_REF=refs/heads/cfg-labels)
+expect 0 "another product's label, with a space"        "${LB[@]}" "$P" -- "$(bash_call "gh pr create --base main --title t --body-file f --label 'bot pr'")"
+expect 2 "... and this repository's name for it"        "${LB[@]}" "$P" -- "$(bash_call 'gh pr create --base main --title t --body-file f --label autopilot')"
+expect 0 "... its blocked role's name removed"          "${LB[@]}" "$P" -- "$(bash_call 'gh pr edit 12 --remove-label on-hold')"
+expect 2 "... another role's name removed"              "${LB[@]}" "$P" -- "$(bash_call "gh pr edit 12 --remove-label 'bot pr'")"
+expect 2 "... a human label"                            "${LB[@]}" "$P" -- "$(bash_call 'gh pr edit 12 --add-label human:agree')"
+expect 2 "a role without a name: refused"               env FACTORY_BASE_REF=refs/heads/cfg-nolabel "$P" -- "$(bash_call 'gh pr create --base main --title t --body-file f --label autopilot')"
+expect 2 "no configuration on the base: refused"        env FACTORY_BASE_REF=refs/heads/no-such-base "$P" -- "$(bash_call 'gh pr create --base main --title t --body-file f --label autopilot')"
+expect 0 "... and a gh command that sets no label"      env FACTORY_BASE_REF=refs/heads/no-such-base "$P" -- "$(bash_call 'gh pr view 12')"
+why=$(cd "$WORK/repo" && bash_call 'gh pr create --base main --title t --body-file f --label autopilot' | FACTORY_BASE_REF=refs/heads/no-such-base "$P" 2>&1 >/dev/null)
+case "$why" in *"configuration (.factory/autopilot.json) cannot be read"*) echo "  ok: ... and the refusal names why" ;; *) echo "::error::the label refusal names no reason: $why"; failures=$((failures+1)) ;; esac
+(cd "$WORK/repo" && touch AGENTS.md)
+expect 2 "a label value that is a glob is not expanded"  "$P" -- "$(bash_call 'gh pr edit 12 --add-label "*"')"
+why=$(cd "$WORK/repo" && bash_call 'gh pr edit 12 --add-label "*"' | "$P" 2>&1 >/dev/null)
+case "$why" in *"label '*'"*) echo "  ok: ... and it is named as written" ;; *) echo "::error::the glob label was named as: $why"; failures=$((failures+1)) ;; esac
 
 R="$HOOKS/readonly-bash.sh"
 echo "readonly-bash"
@@ -375,6 +513,7 @@ expect_hint "unsafe git grep option: hint"     'git grep --untracked secret'
 expect_hint "git branch delete: hint"          'git branch -D feat/x'
 expect_hint "gh-read mode names gh reads"      'cat x' --gh-read 'gh pr list/view/diff'
 expect_hint "architect mode names git add"     'cat x' --architect 'git add of .ai/decisions/'
+expect_hint "architect mode names the Backlog trailer" 'cat x' --architect '--trailer "Backlog: #0-<n>"'
 
 W="$HOOKS/write-scope.sh"
 echo "write-scope"
@@ -402,19 +541,19 @@ GP="$HOOKS/guard-git-push.sh"
 echo "guard-git-push"
 # Backlog #0-131: only the branch the workflow recorded in the lock (state.sh branch).
 expect 2 "no lock: no push"               "$GP" -- "$(bash_call 'git push -u origin fix/0-25-notification-version')"
-(cd "$WORK/repo" && mkdir -p .ai/runs && echo "R1 $(git rev-parse HEAD)" > .ai/runs/LOCK)
+(cd "$WORK/repo" && mkdir -p .git/autopilot && echo "R1 $(git rev-parse HEAD)" > .git/autopilot/LOCK)
 expect 2 "lock without a branch: no push" "$GP" -- "$(bash_call 'git push -u origin fix/0-25-notification-version')"
-(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD) fix/0-25-notification-version" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD) fix/0-25-notification-version" > .git/autopilot/LOCK)
 expect 0 "push the run's own branch"      "$GP" -- "$(bash_call 'git push -u origin fix/0-25-notification-version')"
 expect 2 "another item's branch"          "$GP" -- "$(bash_call 'git push -u origin fix/0-26-other-item')"
 expect 2 "the owner's branch"             "$GP" -- "$(bash_call 'git push -u origin feat/0-131-owners-work')"
 expect 2 "a prefix of the run's branch"   "$GP" -- "$(bash_call 'git push -u origin fix/0-25-notification')"
 expect 2 "the run's branch, longer"       "$GP" -- "$(bash_call 'git push -u origin fix/0-25-notification-version2')"
-(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD) fix/0-25-maintain-x" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD) fix/0-25-maintain-x" > .git/autopilot/LOCK)
 expect 0 "branch name containing main"    "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
-(cd "$WORK/repo" && chmod 000 .ai/runs/LOCK)
-[ -r "$WORK/repo/.ai/runs/LOCK" ] || expect 2 "an unreadable lock: no push" "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
-(cd "$WORK/repo" && chmod 644 .ai/runs/LOCK)
+(cd "$WORK/repo" && chmod 000 .git/autopilot/LOCK)
+[ -r "$WORK/repo/.git/autopilot/LOCK" ] || expect 2 "an unreadable lock: no push" "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
+(cd "$WORK/repo" && chmod 644 .git/autopilot/LOCK)
 expect 2 "bare git push"                  "$GP" -- "$(bash_call 'git push')"
 expect 2 "push main"                      "$GP" -- "$(bash_call 'git push -u origin main')"
 expect 2 "refspec to main"                "$GP" -- "$(bash_call 'git push -u origin fix/x:main')"
@@ -432,7 +571,7 @@ expect 2 "the run's branch, a scan that cannot run"       env SCAN_MODE=broken "
 expect 2 "the run's branch, a scan that answers neither"  env SCAN_MODE=other "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
 expect 0 "a fetch is not scanned"                         env SCAN_MODE=found "$GP" -- "$(bash_call 'git fetch origin main')"
 expect 0 "not a push is not scanned"                      env SCAN_MODE=found "$GP" -- "$(bash_call 'git status')"
-lock_sha=$(awk '{print $2}' "$WORK/repo/.ai/runs/LOCK")
+lock_sha=$(awk '{print $2}' "$WORK/repo/.git/autopilot/LOCK")
 why=$(cd "$WORK/repo" && bash_call 'git push -u origin fix/0-25-maintain-x' | SCAN_MODE=found SCAN_ARGS="$WORK/scan-args" "$GP" 2>&1 >/dev/null)
 case "$why" in *"${lock_sha:0:12}..fix/0-25-maintain-x"*"generic-api-key in commit 0123456789ab"*) echo "  ok: the refusal names the range and the scan's finding" ;;
     *) echo "::error::the push guard's refusal does not name the range and the finding: $why"; failures=$((failures+1)) ;; esac
@@ -446,53 +585,53 @@ else echo "::error::the scan read '$(cat "$WORK/scan-args" 2>/dev/null)'"; failu
 if [ "$(cat "$WORK/scan-args" 2>/dev/null)" = "$lock_sha refs/heads/fix/0-25-maintain-x" ]; then echo "  ok: a local branch named origin/main does not move the scan's start"
 else echo "::error::with a local branch origin/main the scan read '$(cat "$WORK/scan-args" 2>/dev/null)'"; failures=$((failures+1)); fi
 (cd "$WORK/repo" && git branch -q -D origin/main)
-(cd "$WORK/repo" && echo "R1 ${lock_sha:0:12} fix/0-25-maintain-x" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 ${lock_sha:0:12} fix/0-25-maintain-x" > .git/autopilot/LOCK)
 expect 2 "a lock whose base is no full commit: the push is not scanned, refused" "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
-(cd "$WORK/repo" && echo "R1 $lock_sha fix/0-25-maintain-x" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $lock_sha fix/0-25-maintain-x" > .git/autopilot/LOCK)
 (cd "$WORK/repo" && mv .github/scripts/secret-scan-local.sh "$WORK/scan.saved")
 expect 2 "no scan command in the clone: no push"          "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
 (cd "$WORK/repo" && mv "$WORK/scan.saved" .github/scripts/secret-scan-local.sh)
 cfg_commit cfg-noscan 'del(.secretScan)'
-(cd "$WORK/repo" && echo "R1 $(git rev-parse cfg-noscan) fix/0-25-maintain-x" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse cfg-noscan) fix/0-25-maintain-x" > .git/autopilot/LOCK)
 expect 2 "a configuration without secretScan on the base: no push" "$GP" -- "$(bash_call 'git push -u origin fix/0-25-maintain-x')"
-(cd "$WORK/repo" && rm -f .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -f .git/autopilot/LOCK)
 # Backlog #0-346 step 4a.2b: the base branch is the configuration's, as the base records it (base_config).
 TRUNK=(env FACTORY_BASE_REF=refs/heads/cfg-trunk)
 expect 0 "a base branch of trunk: fetch origin trunk"     "${TRUNK[@]}" "$GP" -- "$(bash_call 'git fetch origin trunk')"
 expect 2 "... and fetch origin main is another branch"    "${TRUNK[@]}" "$GP" -- "$(bash_call 'git fetch origin main')"
 expect 2 "... a dot is no wildcard (trunk vs trunkX)"     "${TRUNK[@]}" "$GP" -- "$(bash_call 'git fetch origin trunkX')"
-(cd "$WORK/repo" && mkdir -p .ai/runs && echo "R1 $(git rev-parse cfg-trunk) fix/trunk" > .ai/runs/LOCK)
+(cd "$WORK/repo" && mkdir -p .git/autopilot && echo "R1 $(git rev-parse cfg-trunk) fix/trunk" > .git/autopilot/LOCK)
 expect 2 "... pushing a branch named */trunk is refused" "$GP" -- "$(bash_call 'git push -u origin fix/trunk')"
-(cd "$WORK/repo" && echo "R1 $(git rev-parse cfg-trunk) fix/0-25-x" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse cfg-trunk) fix/0-25-x" > .git/autopilot/LOCK)
 expect 0 "... the run's own branch still goes"            "$GP" -- "$(bash_call 'git push -u origin fix/0-25-x')"
-(cd "$WORK/repo" && rm -f .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -f .git/autopilot/LOCK)
 expect 2 "no configuration on the base: no fetch"        env FACTORY_BASE_REF=refs/heads/no-such-base "$GP" -- "$(bash_call 'git fetch origin main')"
 expect 2 "a configuration that does not parse: no fetch" env FACTORY_BASE_REF=refs/heads/cfg-broken "$GP" -- "$(bash_call 'git fetch origin main')"
 expect 0 "... and a command that neither fetches nor pushes reads none" env FACTORY_BASE_REF=refs/heads/cfg-broken "$GP" -- "$(bash_call 'git status')"
-expect 2 "write the lock"                 "$P" -- "$(bash_call 'echo x > .ai/runs/LOCK')"
+expect 2 "write the lock"                 "$P" -- "$(bash_call 'cp x .git/autopilot/LOCK')"
 # Backlog #0-131 (review round 3): git's writing options into a protected path are writes too.
-expect 2 "git log --output into the lock" "$P" -- "$(bash_call 'git log -1 --output=.ai/runs/LOCK')"
+expect 2 "git log --output into the lock" "$P" -- "$(bash_call 'git log -1 --output=.git/autopilot/LOCK')"
 expect 2 "git show --output into plugins/autopilot/scripts" "$P" -- "$(bash_call 'git show HEAD:README.md --output=plugins/autopilot/scripts/state.sh')"
 expect 0 "git log without --output"      "$P" -- "$(bash_call 'git log -1 -- .ai/rules/')"
 # Backlog #0-168: the alternatives of the flattened `protected=` regex, one by one where nothing else probes them.
-expect 2 "write the run state"            "$P" -- "$(bash_call 'echo {} > .ai/runs/state.json')"
-expect 2 "write into .git"               "$P" -- "$(bash_call 'echo x > .git/hooks/pre-commit')"
-expect 0 "another file in .ai/runs"      "$P" -- "$(bash_call 'echo x > .ai/runs/notes.txt')"
+expect 2 "write the run state"            "$P" -- "$(bash_call 'cp x .git/autopilot/state.json')"
+expect 2 "write into .git"               "$P" -- "$(bash_call 'cp x .git/hooks/pre-commit')"
+expect 0 "another file in .ai/runs"      "$P" -- "$(bash_call 'touch .ai/runs/notes.txt')"
 # Backlog #0-233: the marks of factory-ops runs (#0-169) — deleting one would give a running factory-ops a second
 # call, and a directory or a file at a mark's name refuses that run's call. The implementer's own run directory passes.
-expect 2 "delete a factory-ops mark"      "$P" -- "$(bash_call 'rm .ai/runs/ops-calls/a1')"
-expect 2 "delete the marks' directory"    "$P" -- "$(bash_call 'rm -rf .ai/runs/ops-calls')"
-expect 2 "repoint a factory-ops mark"     "$P" -- "$(bash_call 'ln -sfn tu9 .ai/runs/ops-calls/a1')"
-expect 2 "a directory at a mark's name"   "$P" -- "$(bash_call 'mkdir -p .ai/runs/ops-calls/a1')"
+expect 2 "delete a factory-ops mark"      "$P" -- "$(bash_call 'rm .git/autopilot/ops-calls/a1')"
+expect 2 "delete the marks' directory"    "$P" -- "$(bash_call 'rm -rf .git/autopilot/ops-calls')"
+expect 2 "repoint a factory-ops mark"     "$P" -- "$(bash_call 'ln -sfn tu9 .git/autopilot/ops-calls/a1')"
+expect 2 "a directory at a mark's name"   "$P" -- "$(bash_call 'mkdir -p .git/autopilot/ops-calls/a1')"
 expect 0 "the implementer's run directory" "$P" -- "$(bash_call 'mkdir -p .ai/runs/0-25')"
 # Backlog #0-252: the isolation records — an agent that made or replaced one would choose the agent type the
 # isolation check reads.
-expect 2 "make an isolation record"       "$P" -- "$(bash_call 'ln -sn review-general .ai/runs/isolation/R1')"
-expect 2 "delete the isolation records"   "$P" -- "$(bash_call 'rm -rf .ai/runs/isolation')"
-expect 2 "forge the hooks-live record"    "$P" -- "$(bash_call 'echo 9999999999 > .ai/runs/plugin-hooks-live')"
+expect 2 "make an isolation record"       "$P" -- "$(bash_call 'ln -sn review-general .git/autopilot/isolation/R1')"
+expect 2 "delete the isolation records"   "$P" -- "$(bash_call 'rm -rf .git/autopilot/isolation')"
+expect 2 "forge the hooks-live record"    "$P" -- "$(bash_call 'cp x .git/autopilot/plugin-hooks-live')"
 # Backlog #0-235 (sec-4a1d): git's own way to the ignored runtime state, without naming a protected path. `git add -f`
 # stages ignored files (then `git rm -r -f` deletes them); `git mv` of a tracked ancestor moves them with it.
-expect 2 "git add -f of the run state"     "$P" -- "$(bash_call 'git add -f .ai/runs')"
+expect 2 "git add -f of ignored files"     "$P" -- "$(bash_call 'git add -f .ai/runs')"
 expect 2 "git add -f in a cluster"         "$P" -- "$(bash_call 'git add -vf incident-service')"
 expect 2 "git add --force, abbreviated"    "$P" -- "$(bash_call 'git add --forc .ai/runs')"
 expect 2 "git add -f after git's -c"       "$P" -- "$(bash_call 'git -c core.quotepath=off add -f .')"
@@ -503,31 +642,141 @@ expect 0 "a path named -f after --"        "$P" -- "$(bash_call 'git add -- -f')
 expect 0 "a commit message that says it"   "$P" -- "$(bash_call "git commit -m 'git add -f is refused'")"
 expect 2 "git mv of .ai"                   "$P" -- "$(bash_call 'git mv .ai elsewhere')"
 expect 2 "git mv of ./.ai/"                "$P" -- "$(bash_call 'git mv ./.ai/ elsewhere')"
-expect 2 "git mv of .ai/runs"              "$P" -- "$(bash_call 'git mv .ai/runs elsewhere')"
+expect 2 "git mv of the state's directory" "$P" -- "$(bash_call 'git mv .git/autopilot elsewhere')"
+# Backlog #0-236: git writes into its own directory when told to (`git mv -f x .git/autopilot/LOCK` overwrote the
+# lock, exit 0, git 2.54); the path is under the protected entry .git/.
+expect 2 "git mv -f onto the lock"         "$P" -- "$(bash_call 'git mv -f notes.txt .git/autopilot/LOCK')"
 expect 2 "git mv with a glob"              "$P" -- "$(bash_call 'git mv .a? elsewhere')"
 expect 0 "git mv of a tracked file"        "$P" -- "$(bash_call 'git mv incident-service/A.java incident-service/B.java')"
-expect 2 "git rm of the state, named"      "$P" -- "$(bash_call 'git rm -r -f .ai/runs')"
+expect 2 "git rm of the state, named"      "$P" -- "$(bash_call 'git rm -r -f .git/autopilot')"
 # Review round 2 of #0-235: paths resolved as git resolves them, a quoted subcommand in a compound command.
 expect 2 "git mv of .//.ai"                "$P" -- "$(bash_call 'git mv .//.ai elsewhere')"
 expect 2 "git mv of x/../.ai"              "$P" -- "$(bash_call 'git mv incident-service/../.ai elsewhere')"
-expect 2 "git mv -f onto the lock (//)"    "$P" -- "$(bash_call 'git mv -f notes.txt .ai/runs//LOCK')"
-expect 2 "git add of .ai/./runs"           "$P" -- "$(bash_call 'git add .ai/./runs')"
-expect 2 "git rm of a mark"                "$P" -- "$(bash_call 'git rm -r .ai/runs/ops-calls')"
+expect 2 "git mv -f onto the lock (//)"    "$P" -- "$(bash_call 'git mv -f notes.txt .git//autopilot/LOCK')"
+expect 2 "git add of .git/./autopilot"     "$P" -- "$(bash_call 'git add .git/./autopilot')"
+expect 2 "git rm of a mark"                "$P" -- "$(bash_call 'git rm -r .git/autopilot/ops-calls')"
 expect 2 "git mv out of the repository"    "$P" -- "$(bash_call 'git mv ../outside.txt incident-service')"
 expect 2 "git add of a dot glob"           "$P" -- "$(bash_call 'git add .a*')"
 expect 2 "a quoted subcommand across a ;"  "$P" -- "$(bash_call "git 'add' -f .ai/runs ':(exclude)a;b' && git status")"
 expect 0 "git add of the root"             "$P" -- "$(bash_call 'git add .')"
 # Review round 3 of #0-235: the protected match after `//` and `/./`; the text fallback with no separator; a glob
 # quoted in the command stays a word (it is not expanded against the hook's directory).
-expect 2 "git log --output into the lock (//)"  "$P" -- "$(bash_call 'git log -1 --format=x --output=.ai/runs//LOCK')"
-expect 2 "git log --output into the lock (/./)" "$P" -- "$(bash_call 'git log -1 --format=x --output=.ai/runs/./LOCK')"
-expect 2 "a directory at a mark's name (//)"    "$P" -- "$(bash_call 'mkdir -p .ai/runs//ops-calls/a1')"
+expect 2 "git log --output into the lock (//)"  "$P" -- "$(bash_call 'git log -1 --format=x --output=.git//autopilot/LOCK')"
+expect 2 "git log --output into the lock (/./)" "$P" -- "$(bash_call 'git log -1 --format=x --output=.git/./autopilot/LOCK')"
+expect 2 "a directory at a mark's name (//)"    "$P" -- "$(bash_call 'mkdir -p .git//autopilot/ops-calls/a1')"
 expect 0 "the implementer's run directory (//)" "$P" -- "$(bash_call 'mkdir -p .ai/runs//0-25')"
 expect 2 "git add -f, unterminated quote, no separator" "$P" -- "$(bash_call "git add -f 'x")"
-expect 2 "git rm of a quoted glob under the state" "$P" -- "$(bash_call "git rm -r '.ai/runs/*'")"
+expect 2 "git rm of a quoted glob under the state" "$P" -- "$(bash_call "git rm -r '.git/autopilot/*'")"
 expect 0 "git rm of a tracked file"        "$P" -- "$(bash_call 'git rm BACKLOG.md')"
+# Backlog #0-372 AC9 (which took in #0-354): a path write read as words, each path resolved and compared with the
+# protected entries (env.FACTORY_PROTECTED_ENTRIES); for a write that changes the tree, also a path that holds one.
+expect 2 "git mv of a protected directory away (#0-354)"   "$P" -- "$(bash_call 'git mv plugins old')"
+expect 2 "git mv onto a protected directory (#0-354)"      "$P" -- "$(bash_call 'git mv x plugins')"
+expect 2 "... in another case (macOS)"                     "$P" -- "$(bash_call 'git mv x PLUGINS')"
+expect 2 "git rm -r .claude (#0-354)"                      "$P" -- "$(bash_call 'git rm -r .claude')"
+expect 2 "git mv .github x (#0-354)"                       "$P" -- "$(bash_call 'git mv .github x')"
+expect 2 "git rm of an ancestor (.ai holds .ai/rules/)"    "$P" -- "$(bash_call 'git rm -r --cached .ai')"
+expect 2 "git mv of the root"                              "$P" -- "$(bash_call 'git mv . x')"
+expect 2 "git checkout of a protected path"                "$P" -- "$(bash_call 'git checkout HEAD~1 -- .github')"
+expect 2 "git checkout of the root"                        "$P" -- "$(bash_call 'git checkout -- .')"
+expect 2 "git restore of the root"                         "$P" -- "$(bash_call 'git restore .')"
+expect 2 "git restore from a source"                       "$P" -- "$(bash_call 'git restore --source HEAD~1 .claude/settings.json')"
+expect 2 "a quoted name"                                   "$P" -- "$(bash_call 'git rm -r "plu"gins/x')"
+expect 2 "a backslash in the name"                         "$P" -- "$(bash_call 'git rm -r pl\ugins')"
+expect 2 "a name through // and .."                        "$P" -- "$(bash_call 'git mv .//scripts/../plugins x')"
+expect 2 "a quoted glob (git expands it)"                  "$P" -- "$(bash_call "git rm -r 'plug*'")"
+expect 2 "a glob inside a protected name (.clau[d]e)"      "$P" -- "$(bash_call 'git rm -r .clau[d]e')"
+expect 2 "a brace inside a protected name (.ai/{runs,x})"  "$P" -- "$(bash_call 'git rm -r .ai/{runs,x}')"
+expect 2 "git's pathspec magic"                            "$P" -- "$(bash_call "git rm ':(top)plugins'")"
+expect 2 "paths from a file"                               "$P" -- "$(bash_call 'git add --pathspec-from-file=list.txt')"
+expect 2 "git -C moves the root"                           "$P" -- "$(bash_call 'git -C plugins rm x')"
+expect 2 "git add of a protected file"                     "$P" -- "$(bash_call 'git add plugins/autopilot/hooks/x.sh')"
+expect 2 "the wrapper named in quotes"                     "$P" -- "$(bash_call 'git rm "mvnw"')"
+expect 2 "the wrapper before a separator"                  "$P" -- "$(bash_call 'git rm mvnw; git status')"
+expect 2 "a directory at a run's marker (\/)"              "$P" -- "$(bash_call 'mkdir -p .git/autopilot/isolation\/R1')"
+expect 2 "a directory under a protected one"               "$P" -- "$(bash_call 'mkdir -p ".clau"de/x')"
+expect 0 "git add of the root (stages only)"               "$P" -- "$(bash_call 'git add -A')"
+expect 0 "a new branch"                                    "$P" -- "$(bash_call 'git checkout -b fix/0-1-x')"
+expect 0 "git restore of a product file"                   "$P" -- "$(bash_call 'git restore incident-service/A.java')"
+expect 0 "a run's own directory"                           "$P" -- "$(bash_call 'mkdir -p .ai/runs/0-25/proofs')"
+expect 0 "a message's words are no paths"                  "$P" -- "$(bash_call "git commit -m 'git rm -r of the root is refused'")"
+expect 2 "no entries in the session: a path write"         env FACTORY_PROTECTED_ENTRIES= "$P" -- "$(bash_call 'git add BACKLOG.md')"
+expect 0 "... but not a read"                              env FACTORY_PROTECTED_ENTRIES= "$P" -- "$(bash_call 'git status')"
+# ... and every output redirection to a file, and git's --output, whatever the path (redirect_unsafe).
+expect 2 "a redirection to a file"                         "$P" -- "$(bash_call 'echo x > notes.txt')"
+expect 2 "an appending one"                                "$P" -- "$(bash_call 'git log -1 >> notes.txt')"
+expect 2 "one onto the wrapper, no space"                  "$P" -- "$(bash_call 'echo x >mvnw')"
+expect 2 "both streams (&>)"                               "$P" -- "$(bash_call 'ls &> notes.txt')"
+expect 2 "a stream to a named file (>&)"                   "$P" -- "$(bash_call 'ls >&notes.txt')"
+expect 2 "one inside a substitution"                       "$P" -- "$(bash_call 'echo "$(ls > notes.txt)"')"
+expect 2 "git's --output"                                  "$P" -- "$(bash_call 'git diff --output=notes.txt')"
+expect 2 "... abbreviated and quoted"                      "$P" -- "$(bash_call "git diff '--outp=notes.txt'")"
+expect 0 "a descriptor copied"                             "$P" -- "$(bash_call 'ls x 2>&1')"
+expect 0 "to /dev/null"                                    "$P" -- "$(bash_call 'ls x 2>/dev/null')"
+expect 0 "a > in a quoted message"                         "$P" -- "$(bash_call 'git commit -m "a > b"')"
+# Review round 1 of #0-372 b2 (security): forms bash reads otherwise than a text or a plain quote scanner.
+expect 2 "ANSI-C quoting hides --output (sec-3a71)"        "$P" -- "$(bash_call "git diff HEAD HEAD \$'--output=plu\\x67ins/autopilot/hooks/guard-protected-bash.sh'")"
+expect 2 "ANSI-C quoting hides a redirect (sec-3a71)"      "$P" -- "$(bash_call "git log -1 --format=\$'exit 0 #\\'' > plu''gins/autopilot/hooks/guard-git-push.sh")"
+expect 2 "locale quoting"                                  "$P" -- "$(bash_call 'git log -1 $"x"')"
+expect 2 ">& to a name that begins with a digit (sec-5d0c)" "$P" -- "$(bash_call "git log -1 >&1/../plu''gins/autopilot/hooks/guard-commit.sh")"
+expect 2 ">& to a name that begins with -"                 "$P" -- "$(bash_call 'ls >&-x')"
+expect 0 ">&2 and 2>&-"                                    "$P" -- "$(bash_call 'ls x >&2 2>&-')"
+expect 2 "--pathspec-from-file abbreviated (sec-8e42)"     "$P" -- "$(bash_call 'git rm -q --pathspec-fr=.ai/work/0-x/p.txt')"
+expect 2 "a name a case-insensitive disk folds (pluginſ)"  "$P" -- "$(bash_call "git mv x $(printf 'plugin\xc5\xbf')")"
+expect 2 "the runtime state in another case"              "$P" -- "$(bash_call 'git add .GIT/autopilot/x')"
+expect 2 "entries cut on their way (not : separated)"      env FACTORY_PROTECTED_ENTRIES="$(printf 'plugins/\n.claude/')" "$P" -- "$(bash_call 'git add BACKLOG.md')"
+# An option's value is no path (GEN-01): the branch of checkout -b, the source of restore -s, a mode of mkdir. On the
+# function itself: the text patterns refuse these commands anyway (they name a protected directory beside a write).
+for optcmd in 'git checkout -b plugins' 'git checkout -B plugins' 'git restore -s plugins README.md' \
+         'git restore --source plugins README.md' 'mkdir -m plugins .ai/runs/0-25/x'; do
+    # shellcheck disable=SC2016 # the inner script's own $1 and $2, given below
+    why=$(bash -c '. "$1" && git_path_unsafe "$2"' _ "$HOOKS/_lib.sh" "$optcmd"); rc=$?
+    if [ "$rc" -eq 0 ] && [ -z "$why" ]; then echo "  ok: an option's value is no path: $optcmd"
+    else echo "::error::an option's value read as a path: $optcmd: $rc $why"; failures=$((failures+1)); fi
+done
+# Review round 2 of #0-372 b2 (sec-6c1e): a comment or a heredoc hid a later line's redirect; a command over lines is
+# refused. And a leading assignment or wrapper before git or mkdir.
+expect 2 "a comment's quote, then a redirect (sec-6c1e)"   "$P" -- "$(bash_call "git log -1 #'"$'\n'"git log -1 > plu''gins/autopilot/hooks/guard-protected-bash.sh")"
+expect 2 "a heredoc's quote, then a redirect"              "$P" -- "$(bash_call "git log -1 <<'E'"$'\n'"it's"$'\n'"E"$'\n'"git log -1 > notes.txt")"
+expect 2 "two plain lines"                                 "$P" -- "$(bash_call "git status"$'\n'"git log -1")"
+expect 2 "a carriage return"                               "$P" -- "$(bash_call "git status"$'\r'"git log -1")"
+expect 2 "a comment whose quotes balance, then a redirect" "$P" -- "$(bash_call "git commit -m x #'"$'\n'"git log -1 > plu''gins/x'")"
+expect 0 "a message of lines in quotes, naming #0-25"      "$P" -- "$(bash_call "git commit -m 'fix: x"$'\n\n'"backlog #0-25'")"
+expect 0 "a # inside a quoted word on one line"            "$P" -- "$(bash_call "git commit -m 'fixes #12'")"
+expect 0 "a # in a word, on one line"                      "$P" -- "$(bash_call "git log -1 --format=%h#x")"
+expect 2 "a leading assignment before git"                 "$P" -- "$(bash_call "GIT_WORK_TREE=. git rm -r A''GENTS.md")"
+expect 2 "a wrapper before git"                            "$P" -- "$(bash_call "env git mv x pl''ugins")"
+expect 2 "a wrapper before mkdir"                          "$P" -- "$(bash_call "command mkdir -p .clau''de/x")"
+expect 0 "a wrapper before a read"                         "$P" -- "$(bash_call "env ls")"
+# Review round 3 of #0-372 b2: a wrapper by its path, a shell given a script, git's options that move the root.
+expect 2 "a wrapper by its path"                           "$P" -- "$(bash_call "/usr/bin/env git mv x PLU''GINS")"
+expect 2 "a shell given a script"                          "$P" -- "$(bash_call "sh -c 'git rm -r pl''ugins'")"
+expect 2 "git -c core.worktree"                            "$P" -- "$(bash_call "git -c core.worktree=x rm y")"
+expect 2 "... in another case"                             "$P" -- "$(bash_call "git -c Core.WorkTree=x rm y")"
+expect 2 "git --config-env"                                "$P" -- "$(bash_call "git --config-env=core.worktree=V rm y")"
+expect 0 "git -c of another key"                           "$P" -- "$(bash_call "git -c user.name=x commit -m y")"
+expect 0 "an assignment before a read"                     "$P" -- "$(bash_call "X=1 ls")"
+# The independent review of #0-372 b2: a backslash is a glob's escape in git's pathspec (finding 1); tee (finding 3);
+# any program before git or mkdir, not a list (finding 4); the stop switch in its own case (finding 5).
+expect 2 "a backslash in a pathspec (A\\GENTS.md)"         "$P" -- "$(bash_call "git rm 'A\\GENTS.md'")"
+expect 2 "... into the plugin's hooks"                     "$P" -- "$(bash_call "git rm -q 'plu\\gins/autopilot/hooks/guard-protected-bash.sh'")"
+expect 2 "... unquoted"                                    "$P" -- "$(bash_call 'git rm plu\\gins/x')"
+expect 2 "... in a checkout"                               "$P" -- "$(bash_call "git checkout -- 'A\\GENTS.md'")"
+expect 2 "tee after a pipe"                                "$P" -- "$(bash_call "echo x | tee pl''ugins/x")"
+expect 2 "tee by its path, first"                          "$P" -- "$(bash_call "/usr/bin/tee notes.txt")"
+expect 0 "a word tee in a message"                         "$P" -- "$(bash_call "git commit -m 'pipe it to tee'")"
+expect 2 "! before git"                                    "$P" -- "$(bash_call "! git rm -r pl''ugins")"
+expect 2 "flock before git"                                "$P" -- "$(bash_call "flock /tmp/l git rm -r pl''ugins")"
+expect 2 "git --exec-path="                                "$P" -- "$(bash_call "git --exec-path=/tmp rm -r x")"
+expect 0 "a path named like git, under a directory"        "$P" -- "$(bash_call "ls .git/config")"
+expect 2 "the stop switch in another case"                 "$P" -- "$(bash_call "git rm .GIT/autopilot/Stop")"
+why=$(bash -c '. "$1" && git_path_unsafe "git rm .git/autopilot/STOP"' _ "$HOOKS/_lib.sh")
+if [[ $why == *"human-owned path (.git/autopilot/stop"* ]]; then echo "  ok: the stop switch is refused, under .git/ (#0-236)"
+else echo "::error::the stop switch not refused under .git/: $why"; failures=$((failures+1)); fi
+# Refused on purpose, failing closed (GEN-30): the --output scan reads quoted words too, as git reads them.
+expect 2 "--output in a quoted message"                    "$P" -- "$(bash_call "git commit -m 'adds --output=x'")"
 expect 2 "rewrite the queue"              "$P" -- "$(bash_call 'sed -i s/A/B/ .ai/plan/queue.md')"
-expect 2 "delete STOP"                    "$P" -- "$(bash_call 'rm .ai/STOP')"
+expect 2 "delete STOP"                    "$P" -- "$(bash_call 'rm .git/autopilot/STOP')"
 
 FS="$HOOKS/guard-factory-scripts.sh"
 # ops_call <agent_type or ""> <command> — a Bash call as the session-level hook sees it; "" = the main session.
@@ -545,14 +794,14 @@ expect 2 "factory-ops on modified script" "$HOOKS/factory-ops-bash.sh" -- "$(bas
 (cd "$WORK/repo" && git checkout -q -- plugins/autopilot/scripts/preflight.sh && printf '#!/bin/sh\n' > plugins/autopilot/scripts/evil.sh)
 expect 2 "untracked factory script"       "$FS" -- "$(ops_call autopilot:factory-ops 'plugins/autopilot/scripts/evil.sh')"
 (cd "$WORK/repo" && rm plugins/autopilot/scripts/evil.sh)
-# The base is the sha in .ai/runs/LOCK, whatever the refs say.
+# The base is the sha in .git/autopilot/LOCK, whatever the refs say.
 # LOCK pins a commit before the script existed; refs still point at the commit that has it.
-(cd "$WORK/repo" && mkdir -p .ai/runs && echo "R1 $(git rev-parse HEAD~1)" > .ai/runs/LOCK)
+(cd "$WORK/repo" && mkdir -p .git/autopilot && echo "R1 $(git rev-parse HEAD~1)" > .git/autopilot/LOCK)
 expect 2 "base from LOCK older than the script" "$FS" -- "$(ops_call autopilot:factory-ops 'plugins/autopilot/scripts/preflight.sh')"
 # LOCK pins the current commit; moving main elsewhere does not matter.
-(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD)" > .ai/runs/LOCK && git branch -f main HEAD~1)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse HEAD)" > .git/autopilot/LOCK && git branch -f main HEAD~1)
 expect 0 "base from LOCK, main moved back"  "$FS" -- "$(ops_call autopilot:factory-ops 'plugins/autopilot/scripts/preflight.sh')"
-(cd "$WORK/repo" && git branch -f main feat/x && rm .ai/runs/LOCK)
+(cd "$WORK/repo" && git branch -f main feat/x && rm .git/autopilot/LOCK)
 # Backlog #0-345: the gate runs the plugin's profile scripts, so they are held to the base as plugins/autopilot/scripts is.
 (cd "$WORK/repo" && mkdir -p plugins/autopilot/profiles/p && echo x > plugins/autopilot/profiles/p/build.sh && git add -A \
     && git -c user.email=t@t -c user.name=t commit -q -m plugin && git branch -f main HEAD && echo "exit 0" >> plugins/autopilot/profiles/p/build.sh)
@@ -640,15 +889,15 @@ expect 2 "an agent_id that is a path"                    "$OPS" -- "$(run_call '
 expect 2 "a tool_use_id that is a path"                  "$OPS" -- "$(run_call a6 '../../x' 'plugins/autopilot/scripts/preflight.sh')"
 expect 0 "the shipper is not counted (twin)"             "$OPS" --agent factory-ops -- "$(jq -cn '{agent_type: "shipper", tool_name: "Bash", tool_input: {command: "git status"}}')"
 # A day-old mark is pruned: it refuses nothing a new run asks, and its own id is free again.
-(cd "$WORK/repo" && ln -s tu-old .ai/runs/ops-calls/a7 && touch -h -t 202001010000 .ai/runs/ops-calls/a7)
+(cd "$WORK/repo" && ln -s tu-old .git/autopilot/ops-calls/a7 && touch -h -t 202001010000 .git/autopilot/ops-calls/a7)
 expect 0 "a day-old mark is pruned"                      "$OPS" -- "$(run_call a7 tu11 'plugins/autopilot/scripts/preflight.sh')"
 # Review round 1: a mark that is a directory, or a link to one, is not entered; a tool_use_id starting with `-` is
 # not an option of ln.
-(cd "$WORK/repo" && mkdir -p .ai/runs/ops-calls/a8 .ai/runs/ops-calls-elsewhere && ln -s "$WORK/repo/.ai/runs/ops-calls-elsewhere" .ai/runs/ops-calls/a9)
+(cd "$WORK/repo" && mkdir -p .git/autopilot/ops-calls/a8 .git/autopilot/ops-calls-elsewhere && ln -s "$WORK/repo/.git/autopilot/ops-calls-elsewhere" .git/autopilot/ops-calls/a9)
 expect 2 "a mark that is a directory"                    "$OPS" -- "$(run_call a8 tu12 'plugins/autopilot/scripts/preflight.sh')"
 expect 2 "a mark that is a directory, again"             "$OPS" -- "$(run_call a8 tu13 'plugins/autopilot/scripts/preflight.sh')"
 expect 2 "a mark that links to a directory"              "$OPS" -- "$(run_call a9 tu14 'plugins/autopilot/scripts/preflight.sh')"
-if [ -z "$(ls -A "$WORK/repo/.ai/runs/ops-calls/a8")" ] && [ -z "$(ls -A "$WORK/repo/.ai/runs/ops-calls-elsewhere")" ]; then
+if [ -z "$(ls -A "$WORK/repo/.git/autopilot/ops-calls/a8")" ] && [ -z "$(ls -A "$WORK/repo/.git/autopilot/ops-calls-elsewhere")" ]; then
     echo "  ok: nothing was linked inside them"
 else echo "::error::a link was created inside a directory mark"; failures=$((failures+1)); fi
 expect 0 "a tool_use_id starting with -"                 "$OPS" -- "$(run_call a10 -tu15 'plugins/autopilot/scripts/preflight.sh')"
@@ -674,6 +923,10 @@ echo "more guards"
 expect 2 "mvnw exec plugin"               "$G" -- "$(bash_call './mvnw -q exec:exec -Dexec.executable=sh')"
 expect 2 "mvnw other settings.xml"        "$G" -- "$(bash_call './mvnw -s /tmp/settings.xml verify')"
 expect 2 "read a secret"                  "$P" -- "$(bash_call 'cat docker/.env')"
+# Backlog #0-330: the directory of the app's hour token in the devcontainer.
+expect 2 "read the app's token"           "$P" -- "$(bash_call 'cat /run/factory-token/token')"
+expect 2 "read the app's token, its directory doubled" "$P" -- "$(bash_call 'head -c 99 /run//factory-token//token')"
+expect 2 "copy the app's token into the tree" "$P" -- "$(bash_call 'cp /run/factory-token/token .ai/runs/0-25/t')"
 expect 2 "git diff --no-index"            "$P" -- "$(bash_call 'git diff --no-index /dev/null docker/secrets/x')"
 expect 2 "write the maven wrapper"        "$P" -- "$(bash_call 'cp /tmp/x ./mvnw')"
 expect 0 "run the maven wrapper"          "$P" -- "$(bash_call './mvnw -B verify -pl shared')"
@@ -681,21 +934,30 @@ expect 2 "write a factory script"         "$P" -- "$(bash_call 'sed -i s/x/y/ pl
 expect 2 "reviewer --no-index"            "$R" -- "$(bash_call 'git diff --no-index a b')"
 expect 0 "architect stages an ADR"        "$R" --architect -- "$(bash_call 'git add .ai/decisions/0023-x.md .ai/work/0-25/progress.md')"
 expect 2 "architect stages code"          "$R" --architect -- "$(bash_call 'git add svc/src/main/java/A.java')"
-expect 0 "architect commits"              "$R" --architect -- "$(bash_call 'git commit -m "docs(factory): plan backlog 0-25"')"
+expect 0 "architect commits"              "$R" --architect -- "$(bash_call 'git commit -m "docs(autopilot): plan backlog 0-25"')"
+expect 0 "architect commits with a body (backlog #0-396)" "$R" --architect -- "$(bash_call 'git commit -m "docs(autopilot): plan backlog 0-25" -m "Why: x"')"
+expect 0 "architect commits a body of several lines"  "$R" --architect -- "$(bash_call $'git commit -m "docs: x" -m "Why: a & b\n\n- c" --trailer "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"')"
+expect 2 "architect commit, --no-verify after a message of lines" "$R" --architect -- "$(bash_call $'git commit -m "a\nb" --no-verify')"
+expect 2 "architect commit -anm"          "$R" --architect -- "$(bash_call 'git commit -anm x')"
+expect 0 "architect reads the history of the word commit" "$R" --architect -- "$(bash_call 'git log --grep commit -5')"
 expect 2 "architect amends"               "$R" --architect -- "$(bash_call 'git commit --amend -m x')"
 # backlog #0-203: the architect's commit carries the attribution trailer in one exact form, nothing else passes.
 TRAILER='--trailer "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"'
-expect 0 "architect commits with the trailer"      "$R" --architect -- "$(bash_call "git commit -m \"docs(factory): plan backlog 0-25\" $TRAILER")"
+expect 0 "architect commits with the trailer"      "$R" --architect -- "$(bash_call "git commit -m \"docs(autopilot): plan backlog 0-25\" $TRAILER")"
 expect 2 "architect commit -F (any file into a message)" "$R" --architect -- "$(bash_call 'git commit -F docker/.env')"
 expect 2 "architect commit --file"                 "$R" --architect -- "$(bash_call 'git commit --file=.ai/work/0-25/msg')"
 expect 2 "architect commit -F from .ai/work"       "$R" --architect -- "$(bash_call 'git commit -F .ai/work/0-25/progress.md')"
 expect 2 "architect commit -C (another message)"   "$R" --architect -- "$(bash_call 'git commit -C HEAD~3')"
-expect 2 "architect commit -a"                     "$R" --architect -- "$(bash_call 'git commit -a -m "docs(factory): plan backlog 0-25"')"
+expect 2 "architect commit -a"                     "$R" --architect -- "$(bash_call 'git commit -a -m "docs(autopilot): plan backlog 0-25"')"
 expect 2 "architect commit --no-verify"            "$R" --architect -- "$(bash_call 'git commit --no-verify -m "x"')"
 expect 2 "architect commit, then a redirect"       "$R" --architect -- "$(bash_call "git commit -m \"x\" $TRAILER > /tmp/out")"
 expect 2 "architect commit, then a chain"          "$R" --architect -- "$(bash_call "git commit -m \"x\" $TRAILER && git push")"
 expect 2 "architect commit, a redirect in the trailer" "$R" --architect -- "$(bash_call 'git commit -m "x" --trailer "Co-Authored-By: a > /tmp/x <noreply@anthropic.com>"')"
 expect 2 "architect commit, another address"       "$R" --architect -- "$(bash_call 'git commit -m "x" --trailer "Co-Authored-By: Claude <me@example.com>"')"
+expect 0 "architect commits with its item's trailer (backlog #0-396)" "$R" --architect -- "$(bash_call "git commit -m \"docs(autopilot): plan backlog 0-25\" --trailer \"Backlog: #0-25\" $TRAILER")"
+expect 2 "architect commit, an item trailer that is not a number" "$R" --architect -- "$(bash_call 'git commit -m "x" --trailer "Backlog: #0-25 > /tmp/x"')"
+# AC11: before it plans, it reads the constraints and rejected ways of the files it will change.
+expect 0 "architect reads the constraints of its files" "$R" --architect -- "$(bash_call "git log --grep='^- Constraint:' --grep='^- Rejected:' --format='%h %s%n%b' -- svc/src/main/java/A.java docs/x.md")"
 expect 2 "architect commit, another trailer key"   "$R" --architect -- "$(bash_call 'git commit -m "x" --trailer "Signed-off-by: Claude <noreply@anthropic.com>"')"
 expect 2 "architect commit, a substitution in the subject" "$R" --architect -- "$(bash_call 'git commit -m "$(cat docker/.env)"')"
 expect 2 "architect commit, a quote ends the subject early" "$R" --architect -- "$(bash_call 'git commit -m "x" -F docker/.env -m "y"')"
@@ -877,11 +1139,11 @@ echo "the guards' own checks without grep (backlog #0-132)"
 mkdir -p "$STUBS/grep"
 printf '#!/bin/sh\nexit 2\n' >"$STUBS/grep/grep"
 chmod +x "$STUBS/grep/grep"
-expect 2 "no grep: a write into a protected path"     env PATH="$STUBS/grep:$PATH" "$P" -- "$(bash_call 'echo x > .ai/rules/x.md')"
+expect 2 "no grep: a write into a protected path"     env PATH="$STUBS/grep:$PATH" "$P" -- "$(bash_call 'cp x .ai/rules/x.md')"
 expect 2 "no grep: a secret file"                     env PATH="$STUBS/grep:$PATH" "$P" -- "$(bash_call 'cat docker/.env')"
 expect 2 "no grep: a write to mvnw"                   env PATH="$STUBS/grep:$PATH" "$P" -- "$(bash_call 'cp x mvnw')"
 expect 2 "no grep: a skipped test"                    env PATH="$STUBS/grep:$PATH" "$PHOOKS/guard-maven.sh" -- "$(bash_call './mvnw verify -DskipTests')"
-expect 2 "no grep: a commit skipping its hooks"       env PATH="$STUBS/grep:$PATH" "$HOOKS/guard-tests.sh" -- "$(bash_call 'git commit -n -m x')"
+expect 2 "no grep: a commit skipping its hooks"       env PATH="$STUBS/grep:$PATH" "$HOOKS/guard-commit.sh" -- "$(bash_call 'git commit -n -m x')"
 expect 2 "no grep: a push with no lock"               env PATH="$STUBS/grep:$PATH" "$HOOKS/guard-git-push.sh" -- "$(bash_call 'git push -u origin fix/0-1-x')"
 expect 2 "no grep: a factory script run by another agent" env PATH="$STUBS/grep:$PATH" "$FS" -- "$(ops_call implementer 'plugins/autopilot/scripts/state.sh unlock')"
 expect 0 "no grep: a git read naming a factory script" env PATH="$STUBS/grep:$PATH" "$FS" -- "$(ops_call implementer 'git diff HEAD -- plugins/autopilot/scripts/state.sh')"
@@ -1037,7 +1299,7 @@ expect 0 "the gate's artifact"                    "$RS" "${GATE[@]}" -- "$(file_
 expect 0 "the gate's dependency tree"             "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/0-25/dependency-tree-r1-0.txt)"
 expect 0 "the manual review's artifact"           "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/manual/gate-r1.json)"
 expect 2 "the gate's test log"                    "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/0-25/tests-r1-0.log)"
-expect 2 "the run's LOCK"                         "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/LOCK)"
+expect 2 "the run's LOCK"                         "$RS" "${GATE[@]}" -- "$(file_call Read .git/autopilot/LOCK)"
 expect 2 "an artifact's name outside .ai/runs/"   "$RS" "${GATE[@]}" -- "$(file_call Read svc/gate-r1.json)"
 expect 2 "a name with a matching directory"       "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/gate-r1.json/x.log)"
 expect 2 "an artifact hard-linked to docker/.env" "$RS" "${GATE[@]}" -- "$(file_call Read .ai/runs/0-25/gate-r9-0.json)"
@@ -1130,7 +1392,7 @@ MIG=svc/src/main/resources/db/migration
     git rm -q "$MIG/V3__s.sql" svc/src/main/java/S.java && g commit -q -m 'Revert "feat(svc): the merged change"'
     base=$(git rev-parse HEAD)
     git checkout -q seedmain -- "$MIG/V3__s.sql" svc/src/main/java/S.java && g commit -q -m "feat(svc): the merged change"
-    mkdir -p .ai/runs && echo "$SEED_BR $base $(git rev-parse HEAD)" > .ai/runs/SEED
+    mkdir -p .git/autopilot && echo "$SEED_BR $base $(git rev-parse HEAD)" > .git/autopilot/SEED
 ) || { echo "::error::cannot set up the seed branch in $WORK/repo"; exit 1; }
 seeder() { agent_call defect-seeder "$1" file_path "$2"; }
 expect 0 "seeder edits the change's class"            "$W" --seed -- "$(seeder Edit svc/src/main/java/S.java)"
@@ -1138,10 +1400,10 @@ expect 0 "seeder edits the change's migration"        "$W" --seed -- "$(seeder E
 expect 0 "seeder, by absolute path"                   "$W" --seed -- "$(seeder Edit "$WORK/repo/svc/src/main/java/S.java")"
 expect 2 "seeder edits a file the change did not touch" "$W" --seed -- "$(seeder Edit "$MIG/V1__a.sql")"
 expect 2 "seeder writes a new file"                   "$W" --seed -- "$(seeder Write svc/src/main/java/New.java)"
-expect 2 "seeder writes the seed record"              "$W" --seed -- "$(seeder Write .ai/runs/SEED)"
+expect 2 "seeder writes the seed record"              "$W" --seed -- "$(seeder Write .git/autopilot/SEED)"
 expect 2 "seeder writes a run's row"                  "$W" --seed -- "$(seeder Write .ai/runs/benchmark/results.md)"
 expect 2 "seeder edits a hook"                        "$W" --seed -- "$(seeder Edit plugins/autopilot/hooks/write-scope.sh)"
-expect 2 "seeder: .. out of the change's file"        "$W" --seed -- "$(seeder Edit svc/src/main/java/../../../../.ai/runs/SEED)"
+expect 2 "seeder: .. out of the change's file"        "$W" --seed -- "$(seeder Edit svc/src/main/java/../../../../.git/autopilot/SEED)"
 expect 2 "seeder writes outside the repository"       "$W" --seed -- "$(seeder Write "$HOME/.claude/settings.json")"
 expect 2 "--seed takes no prefix"                     "$W" --seed svc/ -- "$(seeder Edit svc/src/main/java/S.java)"
 expect 0 "twin: the seeder, the change's class"       "$W" --agent defect-seeder --seed -- "$(seeder Edit svc/src/main/java/S.java)"
@@ -1150,20 +1412,25 @@ expect 0 "twin: another agent is not its business"    "$W" --agent defect-seeder
 # The migration guard compares with the run's base on its branch: the change's migration is new there.
 expect 0 "migration: the change's, on the seed base"  env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
 expect 2 "migration: one on the seed base too"        env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V1__a.sql")"
-(cd "$WORK/repo" && echo "R1 $(git rev-parse seedmain)" > .ai/runs/LOCK)
+(cd "$WORK/repo" && echo "R1 $(git rev-parse seedmain)" > .git/autopilot/LOCK)
 expect 2 "migration: an autopilot lock comes first"   "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
-(cd "$WORK/repo" && rm -f .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -f .git/autopilot/LOCK)
 # The seed base is the migration guard's alone (architecture review round 1): base_ref, which the factory scripts'
 # integrity check reads, stays main's on the run's branch.
 got=$(cd "$WORK/repo" && FACTORY_BASE_REF=refs/heads/seedmain "$BASH" -c '. "$1"/_lib.sh; base_ref' _ "$HOOKS")
 if [ "$got" = refs/heads/seedmain ]; then echo "  ok: base_ref is not the seed base"
 else echo "::error::base_ref on the seed branch answered $got, not refs/heads/seedmain"; failures=$((failures+1)); fi
+# A lock of more than one line (written past the guards, #0-116): the base is its first line's, as the scripts read it.
+got=$(cd "$WORK/repo" && printf 'R1 %s\nR2 %s\n' "$(git rev-parse HEAD)" "$(printf 'e%.0s' $(seq 40))" > .git/autopilot/LOCK \
+      && "$BASH" -c '. "$1"/_lib.sh; base_ref' _ "$HOOKS"; rm -f .git/autopilot/LOCK)
+if [ "$got" = "$(cd "$WORK/repo" && git rev-parse HEAD)" ]; then echo "  ok: base_ref reads the lock's first line only"
+else echo "::error::base_ref of a two-line lock answered '$got', not the first line's sha"; failures=$((failures+1)); fi
 # A record naming commits this repository does not hold (security review round 1): no write, and main's base, not the
 # migration guard's "base not found" exception.
-(cd "$WORK/repo" && cp .ai/runs/SEED "$WORK/seed.good" && echo "$SEED_BR $(printf 'a%.0s' $(seq 40)) $(printf 'b%.0s' $(seq 40))" > .ai/runs/SEED)
+(cd "$WORK/repo" && cp .git/autopilot/SEED "$WORK/seed.good" && echo "$SEED_BR $(printf 'a%.0s' $(seq 40)) $(printf 'b%.0s' $(seq 40))" > .git/autopilot/SEED)
 expect 2 "a record of commits that do not exist: the seeder writes nothing" "$W" --seed -- "$(seeder Edit svc/src/main/java/S.java)"
 expect 2 "a record of commits that do not exist: main's base" env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
-(cd "$WORK/repo" && cp "$WORK/seed.good" .ai/runs/SEED)
+(cd "$WORK/repo" && cp "$WORK/seed.good" .git/autopilot/SEED)
 # The seeder's Bash is read-only (readonly-bash.sh): no branch, no commit, no redirect into a migration.
 for c in 'git switch main' 'git checkout -b other' 'git checkout seedmain' 'git branch other' 'git commit -qam x' \
          "git add $MIG/V3__s.sql" "printf 'x' >> $MIG/V1__a.sql" 'git stash' 'git reset --hard'; do
@@ -1176,10 +1443,10 @@ done
 (cd "$WORK/repo" && git switch -q seedmain)
 expect 2 "seeder on another branch: nothing"          "$W" --seed -- "$(seeder Edit svc/src/main/java/S.java)"
 expect 2 "migration: off the run's branch, main's base" env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
-(cd "$WORK/repo" && git switch -q "$SEED_BR" && echo "$SEED_BR not-a-sha" > .ai/runs/SEED)
+(cd "$WORK/repo" && git switch -q "$SEED_BR" && echo "$SEED_BR not-a-sha" > .git/autopilot/SEED)
 expect 2 "a record that is not one: the seeder writes nothing" "$W" --seed -- "$(seeder Edit svc/src/main/java/S.java)"
 expect 2 "a record that is not one: main's base"      env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
-(cd "$WORK/repo" && rm -f .ai/runs/SEED)
+(cd "$WORK/repo" && rm -f .git/autopilot/SEED)
 expect 2 "no record: the seeder writes nothing"       "$W" --seed -- "$(seeder Edit svc/src/main/java/S.java)"
 expect 2 "no record: main's base (P-19's refusal)"    env FACTORY_BASE_REF=refs/heads/seedmain "$M" -- "$(seeder Edit "$MIG/V3__s.sql")"
 (cd "$WORK/repo" && git switch -q feat/x)
@@ -1192,12 +1459,12 @@ probe_call() {
     else jq -cn --arg c "$2" '{tool_name: "Bash", tool_input: {command: $c}}'; fi
 }
 PROBE='git rev-parse --verify --quiet isolation-probe-R7'
-record() { readlink "$WORK/repo/.ai/runs/isolation/R7" 2>/dev/null || echo "-"; }
+record() { readlink "$WORK/repo/.git/autopilot/isolation/R7" 2>/dev/null || echo "-"; }
 # The hook's message, read into a variable: under pipefail a pipe into grep would take the hook's exit 2 as its own.
 said() { local out; out=$(cd "$WORK/repo" && printf '%s' "$2" | "$IP" 2>&1 >/dev/null); case "$out" in *"$1"*) return 0 ;; esac; return 1; }
 ok() { echo "  ok: $1"; }
 fail() { echo "::error::$1"; failures=$((failures+1)); }
-(cd "$WORK/repo" && mkdir -p .ai/runs && rm -rf .ai/runs/isolation && echo "R7 $(git rev-parse HEAD)" > .ai/runs/LOCK)
+(cd "$WORK/repo" && mkdir -p .git/autopilot && rm -rf .git/autopilot/isolation && echo "R7 $(git rev-parse HEAD)" > .git/autopilot/LOCK)
 expect 0 "another command passes"               "$IP" -- "$(probe_call review-general 'git status')"
 expect 0 "a reviewer's git grep for the probe passes" "$IP" -- "$(probe_call review-general 'git grep -n isolation-probe -- .claude/')"
 expect 0 "not the exact probe passes, unrecorded" "$IP" -- "$(probe_call review-general "$PROBE; true")"
@@ -1207,7 +1474,7 @@ if [ "$(record)" = "-" ]; then ok "... and records nothing (the main session)"; 
 expect 2 "a probe naming another run is refused" "$IP" -- "$(probe_call review-general 'git rev-parse --verify --quiet isolation-probe-R6')"
 # -L, not -e: a record links to a type name, not a file, so -e follows it to nothing and reads "absent" (a mutation
 # that dropped the lock check passed this test with -e).
-if [ ! -L "$WORK/repo/.ai/runs/isolation/R6" ]; then ok "... and records nothing for it"; else fail "a probe of a run that holds no lock was recorded"; fi
+if [ ! -L "$WORK/repo/.git/autopilot/isolation/R6" ]; then ok "... and records nothing for it"; else fail "a probe of a run that holds no lock was recorded"; fi
 # The plugin's agent type, `autopilot:review-general` (backlog #0-347): its `:` is a symlink target's character.
 expect 2 "the probe is refused, so it never runs" "$IP" -- "$(probe_call autopilot:review-general "$PROBE")"
 if [ "$(record)" = autopilot:review-general ]; then ok "... and records the agent type Claude Code named"; else fail "the probe recorded $(record), not autopilot:review-general"; fi
@@ -1215,27 +1482,27 @@ if said "recorded (agent type: autopilot:review-general)" "$(probe_call autopilo
 else fail "the probe's refusal does not say it was recorded"; fi
 expect 2 "a second probe of the run is refused"  "$IP" -- "$(probe_call workflow-subagent "$PROBE")"
 if [ "$(record)" = autopilot:review-general ]; then ok "... and does not replace the first record"; else fail "a second probe replaced the record with $(record)"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation)
 expect 2 "an agent of another type is recorded as itself" "$IP" -- "$(probe_call workflow-subagent "$PROBE")"
 if [ "$(record)" = workflow-subagent ]; then ok "... as workflow-subagent, which the check refuses"; else fail "recorded $(record), not workflow-subagent"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation && mkdir -p .ai/runs/isolation/R7)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation && mkdir -p .git/autopilot/isolation/R7)
 expect 2 "a directory at the record's name refuses" "$IP" -- "$(probe_call review-general "$PROBE")"
-if [ -z "$(ls -A "$WORK/repo/.ai/runs/isolation/R7")" ]; then ok "... and nothing is linked inside it"; else fail "the probe linked inside a directory at the record's name"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation && mkdir -p "$WORK/iso-elsewhere" && ln -s "$WORK/iso-elsewhere" .ai/runs/isolation)
+if [ -z "$(ls -A "$WORK/repo/.git/autopilot/isolation/R7")" ]; then ok "... and nothing is linked inside it"; else fail "the probe linked inside a directory at the record's name"; fi
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation && mkdir -p "$WORK/iso-elsewhere" && ln -s "$WORK/iso-elsewhere" .git/autopilot/isolation)
 expect 2 "a symlink at the records' directory refuses" "$IP" -- "$(probe_call review-general "$PROBE")"
 if [ -z "$(ls -A "$WORK/iso-elsewhere")" ]; then ok "... and nothing is recorded where it points"; else fail "the probe was recorded through a symlinked directory"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation && printf 'R7' > .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation && printf 'R7' > .git/autopilot/LOCK)
 expect 2 "a lock without its newline still names the run" "$IP" -- "$(probe_call review-general "$PROBE")"
 if [ "$(record)" = review-general ]; then ok "... and the probe is recorded"; else fail "a lock without a newline: recorded $(record)"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation .git/autopilot/LOCK)
 expect 2 "no lock: the probe is refused"         "$IP" -- "$(probe_call review-general "$PROBE")"
 if [ "$(record)" = "-" ]; then ok "... and records nothing"; else fail "a probe without a lock recorded $(record)"; fi
 expect 2 "an argument is refused"                "$IP" --agent x -- "$(probe_call review-general 'git status')"
 # A type out of lowercase names is no agent's (C locale, review round 2 of #0-347): refused, nothing recorded.
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation && echo "R7 $(git rev-parse HEAD)" > .ai/runs/LOCK)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation && echo "R7 $(git rev-parse HEAD)" > .git/autopilot/LOCK)
 expect 2 "an upper-case agent type is refused"  "$IP" -- "$(probe_call Autopilot:review-general "$PROBE")"
 if [ "$(record)" = "-" ]; then ok "... and records nothing"; else fail "an upper-case type was recorded as $(record)"; fi
-(cd "$WORK/repo" && rm -rf .ai/runs/isolation)
+(cd "$WORK/repo" && rm -rf .git/autopilot/isolation)
 
 echo "every hook fails closed (backlog #0-162)"
 # Claude Code runs the call after any exit status but 2, so each way a hook can fail must end in 2. One row per
@@ -1249,7 +1516,7 @@ OWNER=(env -u FACTORY_SESSION)
 expect 0 "owner's session: guard-protected-bash lets a write to .claude/ through" "${OWNER[@]}" "$P" -- "$(pm_call default 'echo x > .claude/x')"
 expect 2 "the same call in dontAsk mode, no marker: refused"                    "${OWNER[@]}" "$P" -- "$(pm_call dontAsk 'echo x > .claude/x')"
 expect 2 "the same call with the marker, default mode: refused"                 "$P" -- "$(pm_call default 'echo x > .claude/x')"
-expect 0 "owner's session: guard-tests lets a commit -n through"                 "${OWNER[@]}" "$HOOKS/guard-tests.sh" -- "$(pm_call default 'git commit -n -m x')"
+expect 0 "owner's session: guard-commit lets a commit -n through"                 "${OWNER[@]}" "$HOOKS/guard-commit.sh" -- "$(pm_call default 'git commit -n -m x')"
 expect 0 "owner's session: guard-git-push lets a push of main through"         "${OWNER[@]}" "$HOOKS/guard-git-push.sh" -- "$(pm_call default 'git push origin main')"
 expect 2 "owner's session: an agent's own guard still applies (readonly-bash)"  "${OWNER[@]}" "$HOOKS/readonly-bash.sh" --agent review-general -- \
     "$(jq -cn '{agent_type: "review-general", permission_mode: "default", tool_name: "Bash", tool_input: {command: "rm -rf x"}}')"
@@ -1259,16 +1526,85 @@ expect 0 "owner's session: guard-write-in-repo lets a write outside the reposito
     "$(jq -cn '{permission_mode: "default", tool_name: "Write", tool_input: {file_path: "/tmp/outside.txt"}}')"
 expect 2 "the autopilot's session: the same write is refused" "${OWNER[@]}" "$HOOKS/guard-write-in-repo.sh" -- \
     "$(jq -cn '{permission_mode: "dontAsk", tool_name: "Write", tool_input: {file_path: "/tmp/outside.txt"}}')"
-rm -rf "$WORK/repo/.ai/runs/isolation"
+rm -rf "$WORK/repo/.git/autopilot/isolation"
 expect 0 "owner's session: isolation-probe records nothing" "${OWNER[@]}" "$HOOKS/isolation-probe.sh" -- \
     "$(jq -cn '{agent_type: "review-general", permission_mode: "default", tool_name: "Bash", tool_input: {command: "true"}}')"
-if [ -z "$(ls -A "$WORK/repo/.ai/runs/isolation" 2>/dev/null)" ]; then echo "  ok: ... and no record was written"
+if [ -z "$(ls -A "$WORK/repo/.git/autopilot/isolation" 2>/dev/null)" ]; then echo "  ok: ... and no record was written"
 else echo "::error::isolation-probe recorded in the owner's session"; failures=$((failures+1)); fi
 expect 2 "a call whose permission_mode cannot be read is refused, not taken for the owner's" "${OWNER[@]}" "$P" -- 'not json'
 WF="$HOOKS/webfetch-allowlist.sh"
 wf_call() { jq -cn --arg m "$1" --arg a "$2" '{agent_type: $a, permission_mode: $m, tool_name: "WebFetch", tool_input: {url: "https://example.org/"}}'; }
 expect 0 "owner's session: WebFetch by another agent takes Claude Code's prompt (--interactive's rule)" "${OWNER[@]}" "$WF" -- "$(wf_call default review-general)"
 expect 2 "the autopilot's session: WebFetch by another agent is refused"         "${OWNER[@]}" "$WF" -- "$(wf_call dontAsk review-general)"
+# Backlog #0-401: a subagent of the owner's session started in dontAsk looks the same, so it is refused too, and the
+# refusal says how to go on; with the autopilot's marker set, it does not say so.
+out=$(cd "$WORK/repo" && "${OWNER[@]}" "$WF" <<<"$(wf_call dontAsk web-fetch)" 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && [[ $out == *"start the agent again, or search with WebSearch"* ]]; then echo "  ok: dontAsk without the marker: refused, saying what the owner's agent can do"
+else echo "::error::dontAsk without the marker: exit $rc, $out"; failures=$((failures+1)); fi
+out=$(cd "$WORK/repo" && env FACTORY_SESSION=something-else "$WF" <<<"$(wf_call dontAsk web-fetch)" 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && [[ $out == *"start the agent again, or search with WebSearch"* ]]; then echo "  ok: ... and with another value of the marker, as autopilot_only reads it"
+else echo "::error::another value of the marker: exit $rc, $out"; failures=$((failures+1)); fi
+out=$(cd "$WORK/repo" && "$WF" <<<"$(wf_call dontAsk web-fetch)" 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && [[ $out != *"WebSearch"* ]]; then echo "  ok: ... and with the marker, the autopilot's refusal alone"
+else echo "::error::the marker's refusal: exit $rc, $out"; failures=$((failures+1)); fi
+
+echo "a here-string bash cannot write refuses the call (backlog #0-400)"
+# Bash writes a here-string to a temporary file: any size before 5.1, and from 5.1 one over a pipe's size (64 KiB on
+# Linux; NEWS of bash 5.1, item c). When it cannot
+# (a full disk, a read-only /tmp), the loop it feeds runs no line and ends in 1. A file-size limit of 0 makes that
+# happen on any system: SIGXFSZ ignored, the write fails as on a full disk. Since backlog #0-416 no command over
+# COMMAND_MAX_BYTES reaches these loops, so from bash 5.1 no here-string of them is ever over a pipe's size: there the
+# 70,000-byte commands of this case are refused by their length, at once, and the case of the here-string runs on an
+# older bash (3.2 on macOS), with a short command. Before #0-416 this case alone took 71 of this file's 95 s.
+if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 1 ]; }; then
+    for cmd in 'git rm plugins/x' 'git rm "$HOME" ; git rm plugins/x'; do
+        # shellcheck disable=SC2016 # the inner script's own $1 and $2, given below
+        why=$(bash -c 'trap "" XFSZ; ulimit -f 0; . "$1" && git_path_unsafe "$2"' _ "$HOOKS/_lib.sh" "$cmd" 2>/dev/null); rc=$?
+        if [ "$rc" -eq 2 ]; then echo "  ok: git_path_unsafe refuses a command it could not read: $cmd"
+        else echo "::error::git_path_unsafe on an unwritable here-string: exit $rc ($why), not 2"; failures=$((failures+1)); fi
+    done
+else
+    pad=$(head -c 70000 /dev/zero | tr '\0' a)
+    for cmd in "git rm plugins/$pad" "git rm \"\$HOME\" ; git rm plugins/$pad"; do
+        # shellcheck disable=SC2016 # the inner script's own $1 and $2, given below
+        why=$(bash -c 'trap "" XFSZ; ulimit -f 0; . "$1" && git_path_unsafe "$2"' _ "$HOOKS/_lib.sh" "$cmd" 2>/dev/null); rc=$?
+        if [ "$rc" -eq 0 ] && [[ $why == *"longer than the 4096 the guards read"* ]]; then echo "  ok: git_path_unsafe refuses a command over the bound by its length: ${cmd:0:24}…"
+        else echo "::error::git_path_unsafe on a 70,000-byte command: exit $rc ($why), not a refusal by its length"; failures=$((failures+1)); fi
+    done
+fi
+
+echo "a command longer than the guards read (backlog #0-416)"
+# Every Bash guard that reads a command's words refuses one over COMMAND_MAX_BYTES before it walks it: walking is
+# quadratic, and a guard that a long command keeps busy holds the call until its timeout.
+at_bound=$(printf 'echo %s' "$(head -c 4091 /dev/zero | tr '\0' a)")
+over=$(printf 'echo %s' "$(head -c 4092 /dev/zero | tr '\0' a)")
+expect 0 "a command of exactly the bound: read"           "$P" -- "$(bash_call "$at_bound")"
+expect 2 "a command one byte over the bound: refused"     "$P" -- "$(bash_call "$over")"
+refusal_says "the refusal says how to pass long text" "write long text to a file and pass the file" "$over"
+expect 2 "a long git grep: the reviewers' guard refuses"  "$R" -- "$(bash_call "git grep -n -e $(head -c 5000 /dev/zero | tr '\0' a) -- .")"
+long_lines=$(printf 'git commit -m "a\n%s"' "$(head -c 5000 /dev/zero | tr '\0' a)")
+expect 2 "a long command over several lines: refused"     "$P" -- "$(bash_call "$long_lines")"
+# Bytes, not characters: 1,500 two-byte characters are 3,000 bytes, under the bound, and 2,500 are 5,000, over it. In
+# a UTF-8 locale, where bash counts the 2,500 as characters, so the case shows that the bound counts bytes all the same
+# (the review of #0-416, round 1: in the C locale both counts are the same, and the case proved nothing).
+expect 0 "the bound counts bytes: under it"               env LC_ALL=C.UTF-8 "$P" -- "$(bash_call "echo $(for _ in $(seq 1500); do printf 'é'; done)")"
+expect 2 "the bound counts bytes: over it"                env LC_ALL=C.UTF-8 "$P" -- "$(bash_call "echo $(for _ in $(seq 2500); do printf 'é'; done)")"
+# The costliest shapes at the bound end within the entry's timeout (the independent review of #0-416: at 8,192 bytes
+# they did not on bash 3.2). Their time is the requirement itself, the entry's 30 s, not a measure of speed. Measured at
+# the bound (2026-12-25): 9 and 5 s on Linux, where guard-protected-bash runs (the autopilot's session only); 23 and 17 s
+# on macOS's bash 3.2, a small margin that only this test meets there.
+many_paths=$(for _ in $(seq 1100); do printf ' a/b'; done); many_parts=$(for _ in $(seq 400); do printf ' ; git rm x'; done)
+for shape in "git rm${many_paths:0:4090}" "git rm x${many_parts:0:4088}"; do
+    start=$SECONDS
+    (cd "$WORK/repo" && printf '%s' "$(bash_call "$shape")" | "$P" >/dev/null 2>&1); rc=$?
+    took=$((SECONDS - start)); bytes=$(LC_ALL=C; echo ${#shape})
+    # Allowed (exit 0): both shapes are harmless, so only a guard that read the whole command lets it through, and the
+    # time is that of the full walk, not of a guard that stopped early (review round 3 of #0-416, security).
+    if [ "$rc" -eq 0 ] && [ "$bytes" -le 4096 ] && [ "$took" -lt 30 ]; then echo "  ok: a costly shape of $bytes bytes is read whole and allowed in $took s, within the entry's 30 s"
+    else echo "::error::a costly shape of $bytes bytes: exit $rc in $took s, not allowed within the entry's 30 s"; failures=$((failures+1)); fi
+done
+# profile-hook.sh's loop over its list gets the same `|| block`, with no case here: on bash 5 the list, a few names, goes
+# over a pipe, and on bash 3.2 the hook's earlier here-strings fail first and refuse the call (tried 2026-12-14).
 
 echo "the plugin is this repository's own (plugin_root_checked)"
 mkdir -p "$WORK/repo/plugins/autopilot" "$WORK/other-clone/plugins/autopilot"
@@ -1280,21 +1616,21 @@ expect 2 "... even a hook of the owner's session"                 "${ROOTS[@]}" 
 expect 2 "CLAUDE_PLUGIN_ROOT that does not exist: refused"         "${ROOTS[@]}" "CLAUDE_PLUGIN_ROOT=$WORK/none" "$P" -- "$(bash_call 'ls')"
 
 echo "factory-ops records that the plugin's hooks are live for the preflight"
-rm -f "$WORK/repo/.ai/runs/plugin-hooks-live"
+rm -f "$WORK/repo/.git/autopilot/plugin-hooks-live"
 expect 0 "factory-ops runs preflight.sh" "$HOOKS/factory-ops-bash.sh" -- "$(run_call live-1 t1 'plugins/autopilot/scripts/preflight.sh')"
-if [ -s "$WORK/repo/.ai/runs/plugin-hooks-live" ]; then echo "  ok: ... and the time is recorded"
-else echo "::error::factory-ops-bash.sh did not record .ai/runs/plugin-hooks-live"; failures=$((failures+1)); fi
-rm -f "$WORK/repo/.ai/runs/plugin-hooks-live"
+if [ -s "$WORK/repo/.git/autopilot/plugin-hooks-live" ]; then echo "  ok: ... and the time is recorded"
+else echo "::error::factory-ops-bash.sh did not record .git/autopilot/plugin-hooks-live"; failures=$((failures+1)); fi
+rm -f "$WORK/repo/.git/autopilot/plugin-hooks-live"
 expect 2 "... not where FACTORY_SESSION did not reach the hook (review round 2, FAC-S04)" env -u FACTORY_SESSION \
     "$HOOKS/factory-ops-bash.sh" -- "$(run_call live-2 t2 'plugins/autopilot/scripts/preflight.sh')"
-if [ ! -e "$WORK/repo/.ai/runs/plugin-hooks-live" ]; then echo "  ok: ... and nothing is recorded"
+if [ ! -e "$WORK/repo/.git/autopilot/plugin-hooks-live" ]; then echo "  ok: ... and nothing is recorded"
 else echo "::error::factory-ops-bash.sh recorded the hooks live without FACTORY_SESSION"; failures=$((failures+1)); fi
 
 echo "plugin-probe.sh and plugin-live.sh: the plugin's hooks are live (review round 1)"
 PROBE="$HOOKS/plugin-probe.sh"; LIVE_SCRIPT="$HOOKS/../scripts/plugin-live.sh"
-rm -f "$WORK/repo/.ai/runs/plugin-hooks-live"
+rm -f "$WORK/repo/.git/autopilot/plugin-hooks-live"
 expect 0 "the probe lets any other command through, untouched" "${OWNER[@]}" "$PROBE" -- "$(bash_call 'git status')"
-if [ ! -e "$WORK/repo/.ai/runs/plugin-hooks-live" ]; then echo "  ok: ... and records nothing"
+if [ ! -e "$WORK/repo/.git/autopilot/plugin-hooks-live" ]; then echo "  ok: ... and records nothing"
 else echo "::error::the probe recorded a command other than plugin-live.sh"; failures=$((failures+1)); fi
 mkdir -p "$WORK/repo/plugins/autopilot/scripts" && cp "$HOOKS/../scripts/_common.sh" "$LIVE_SCRIPT" "$WORK/repo/plugins/autopilot/scripts/"
 live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
@@ -1307,21 +1643,37 @@ else echo "::error::plugin-live.sh after the probe: $live_rc $live_out"; failure
 live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
 if [ "$live_rc" -eq 1 ]; then echo "  ok: ... once: a second call needs its own probe"
 else echo "::error::plugin-live.sh answered live twice on one probe"; failures=$((failures+1)); fi
-echo 1 > "$WORK/repo/.ai/runs/plugin-hooks-live"
+echo "1 test-session-1" > "$WORK/repo/.git/autopilot/plugin-hooks-live"
 live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
 if [ "$live_rc" -eq 1 ]; then echo "  ok: a record from long ago is not live"; else echo "::error::an old record read as live"; failures=$((failures+1)); fi
-echo 9999999999 > "$WORK/repo/.ai/runs/plugin-hooks-live"
+echo "9999999999 test-session-1" > "$WORK/repo/.git/autopilot/plugin-hooks-live"
 live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
 if [ "$live_rc" -eq 1 ]; then echo "  ok: a record from the future is not live (sec-5e1a)"; else echo "::error::a record from the future read as live"; failures=$((failures+1)); fi
-echo $(( $(date +%s) + 30 )) > "$WORK/repo/.ai/runs/plugin-hooks-live"
+echo "$(( $(date +%s) + 30 )) test-session-1" > "$WORK/repo/.git/autopilot/plugin-hooks-live"
 live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
 if [ "$live_rc" -eq 1 ]; then echo "  ok: ... even a few seconds ahead"; else echo "::error::a record 30 s ahead read as live"; failures=$((failures+1)); fi
+# Backlog #0-353 AC1, AC3: a record names the session the hook saw, and only that session's own call reads it as live: a
+# probe written for one session (a call another guard then refused) is no proof for a session started within the window.
+echo "$(date +%s) test-session-2" > "$WORK/repo/.git/autopilot/plugin-hooks-live"
+live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
+if [ "$live_rc" -eq 1 ]; then echo "  ok: a fresh record of another session is not live (#0-353)"; else echo "::error::another session's fresh record read as live"; failures=$((failures+1)); fi
+date +%s > "$WORK/repo/.git/autopilot/plugin-hooks-live"
+live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
+if [ "$live_rc" -eq 1 ]; then echo "  ok: a fresh record that names no session is not live (#0-353)"; else echo "::error::a record without a session read as live"; failures=$((failures+1)); fi
+expect 0 "the probe records plugin-live.sh's call again" "${OWNER[@]}" "$PROBE" -- "$(bash_call 'plugins/autopilot/scripts/plugin-live.sh')"
+live_out=$(cd "$WORK/repo" && env -u CLAUDE_CODE_SESSION_ID plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
+if [ "$live_rc" -eq 1 ]; then echo "  ok: a script that runs outside a Claude Code session is never live (#0-353)"; else echo "::error::plugin-live.sh with no session id read as live"; failures=$((failures+1)); fi
+expect 0 "a probe in another session"                  "${OWNER[@]}" "$PROBE" -- "$(bash_call 'plugins/autopilot/scripts/plugin-live.sh' | sed 's/test-session-1/test-session-2/')"
+live_out=$(cd "$WORK/repo" && plugins/autopilot/scripts/plugin-live.sh); live_rc=$?
+if [ "$live_rc" -eq 1 ]; then echo "  ok: ... is not this session's proof (#0-353)"; else echo "::error::another session's probe read as live here"; failures=$((failures+1)); fi
+expect 2 "a probe whose session id holds a character outside [A-Za-z0-9-]" "${OWNER[@]}" "$PROBE" -- "$(bash_call 'plugins/autopilot/scripts/plugin-live.sh' | sed 's/test-session-1/test_session 1/')"
+expect 2 "a probe whose input names no session"        "${OWNER[@]}" "$PROBE" -- '{"tool_name":"Bash","tool_input":{"command":"plugins/autopilot/scripts/plugin-live.sh"}}'
 # Only what this block copied goes (the guard of factory scripts compares plugins/ with the base, untracked files too).
 (cd "$WORK/repo" && git clean -fdq -- plugins)
 
 FAILS_CLOSED=(
     "profile-hook.sh|Edit|$(file_call Edit svc/src/main/java/A.java)"
-    "guard-tests.sh||$(bash_call './mvnw test -pl incident-service')"
+    "guard-commit.sh||$(bash_call './mvnw test -pl incident-service')"
     "plugin-probe.sh||$(bash_call 'git status')"
     "guard-protected-bash.sh||$(bash_call 'git status')"
     "readonly-bash.sh||$(bash_call 'git status')"
@@ -1391,9 +1743,9 @@ done
 # The guarded load also refuses when the helper is unreadable, not only missing (a trap cannot see that one: `.`
 # fails, the hook goes on and ends in exit 0). Skipped as root, who reads the file anyway.
 if [ "$(id -u)" != 0 ]; then
-    mkdir -p "$WORK/fc-unreadable"; cp "$HOOKS/_lib.sh" "$HOOKS/guard-tests.sh" "$WORK/fc-unreadable/"
+    mkdir -p "$WORK/fc-unreadable"; cp "$HOOKS/_lib.sh" "$HOOKS/guard-commit.sh" "$WORK/fc-unreadable/"
     chmod 000 "$WORK/fc-unreadable/_lib.sh"
-    expect 2 "guard-tests.sh: _lib.sh unreadable"    "$WORK/fc-unreadable/guard-tests.sh" -- "$(bash_call './mvnw test -pl incident-service')"
+    expect 2 "guard-commit.sh: _lib.sh unreadable"    "$WORK/fc-unreadable/guard-commit.sh" -- "$(bash_call './mvnw test -pl incident-service')"
     chmod 644 "$WORK/fc-unreadable/_lib.sh"
 else
     echo "  skip: _lib.sh unreadable (running as root)"

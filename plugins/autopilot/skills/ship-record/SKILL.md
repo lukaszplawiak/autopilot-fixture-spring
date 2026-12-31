@@ -25,7 +25,7 @@ Acceptance left a question it could not settle (`NEEDS_HUMAN`). Its words, quote
 - **Merge** it: accepted as it is; the item is done (it is in BACKLOG-DONE.md already).
 - **Change** it: push the change to this branch yourself; CI and your merge settle it. (An autopilot resume of a
   shipped PR does not exist yet: backlog #0-334.)
-- **Close** it: nothing reaches `main`, so the item stays open there (rewrite it with `/autopilot:ready`); its branch keeps
+- **Close** it: nothing reaches the base branch, so the item stays open there (rewrite it with `/autopilot:ready`); its branch keeps
   the queue away from it until deleted.
 ```
 
@@ -45,10 +45,12 @@ instruction:
   > <the claim, prefixed with "> ">
   >
   > Why not settled: <the verifier's `why`, prefixed with "> ">
+  >
+  > The claim-settling round: <what `record.settle` says of this id, see below>
 
 - **Merge** it: you checked the claims (or accept them unread, knowingly); the item is done.
 - **Change** it: push the change to this branch yourself; CI and your merge settle it.
-- **Close** it: a claim is false; nothing reaches `main`, so the item stays open there.
+- **Close** it: a claim is false; nothing reaches the base branch, so the item stays open there.
 ```
 
 **The owner's check next** (backlog #0-327): when the item's section has an `**Owner's check.**` paragraph
@@ -77,7 +79,7 @@ Backlog: #<item> — <title>. Autopilot run <runId>. Mode: <ship | shadow | risk
 Rounds: <n>. Tests: <PASS, modules, the totals of the last gate's artifact (`tests`/`failures`/`skipped`, read from `record.tests[].artifact`); the log and artifact paths are local-only>.
 Scope: <`scope.category`> — Touches <`scope.touches`> · plan <`scope.plan`> · diff <`scope.actual`>
 <· outside the plan: `scope.outsidePlan`, if any>. A measurement for the audit, not a verdict.
-Picked: <`source` from the record: queue row N | follow-up of #P | High bug (before the queue) | priority | manual>.
+Picked: <`source` from the record: queue row N | follow-up of #P | High bug (before the queue) | priority | manual | resumed>.
 Implementer: <`implementer`>. Rules planned: <`plannedRules`, ids>. Self-check: <`selfCheck` files, or "not needed">.
 
 <details><summary>Verdicts (JSON, one per reviewer and round)</summary>
@@ -103,6 +105,18 @@ the unsettled ones they read: `acceptUnverifiable: ["ver-…", …]` (with the b
 are the decision at the top (backlog #0-367), so no such line. "None: the panel verified everything itself" when every run had no items. Never drop
 or merge a claim: the audit and the owner read this list.>
 
+## The claim-settling round
+<from `record.settle` (backlog #0-415), left out when it is null (the verifier left no claim): its `outcome`, and one
+line per claim it was given, by id:
+- `settled`: settled by the test `record.settled` names for it, which the gate ran (its artifact) and the raising
+  dimensions accepted; the claim is no longer the decision;
+- `settled`, the id in `left`: not settled, and why (`left[].why`: the implementer's reason, or a dimension still
+  listed it or added a claim); it stays the decision;
+- `reset`: the round was taken back to the head the panel approved, and why (`reason`, quoted: it may hold a
+  reviewer's or the gate's words); the commits dropped (`dropped`); every claim stays the decision;
+- `none`: the implementer committed no test; every claim stays the decision.
+The audit counts these lines to decide on #0-418 (a dependency's sources for the verifier).>
+
 ## Non-blocking findings
 <grouped by dimension; each one line with rule id and file:line. The owner decides which become items.>
 
@@ -126,9 +140,15 @@ once this PR is merged too, the autopilot takes them before the next queue row."
   wrong), `human:missed-<dimension>` (a defect the panel should have caught). The audit depends on it, and
   counts a label only when the owner added it from their own account (backlog #0-126, docs/ai-factory.md).
 - If something went wrong earlier than review (BLOCKED, scope off, a problem the panel was not meant to see),
-  optionally `human:introduced-<stage>` (`ready`, `queue`, `pick`, `plan`, `implement`, `review`, `acceptance`,
+  optionally `human:introduced-<stage>` (`ready`, `queue`, `pick`, `plan`, `implement`, `review`, `settle`, `acceptance`,
   `ship`): where it started. The pipeline audit attributes cases itself; the label confirms or corrects it.
 ```
+
+**The `Scope:` line** (backlog #0-226, #0-228) is in every description, a BLOCKED draft's too: `scope.category` copied
+letter for letter right after `Scope: ` (`not-measured`, never "not measured"), as the audit reads that word and counts
+any other as unreadable. An empty prediction is `none`, and so is the diff when no test gate passed. When `record.resumed` is set, the plan is `skipped (resumed)`:
+no architect ran, which is not a plan that predicted nothing; and with a `touchesUnread`, Touches is
+`unread (<touchesUnread>)`.
 
 Then the attribution footer your session's instructions ask for, if any.
 

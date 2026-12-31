@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # PreToolUse, every session: runs the configured profile's hooks for one kind of call (backlog #0-346 AC5, step
-# 4a.2b). The stack's guards (Maven's skip flags, Flyway's applied migrations) are the profile's, not the core's, and
+# 4a.2b). The stack's guards (the build's skip flags, the applied database migrations) are the profile's, not the core's, and
 # hooks.json, the plugin's one wiring place, cannot name a profile: it runs this hook, which reads the profile.
 #
 #   profile-hook.sh Bash   on the Bash matcher
@@ -73,11 +73,15 @@ while IFS= read -r hook; do
         *[!a-z0-9.-]*|.*|*..*) block "the profile $profile names a hook that is not a file name: $hook" ;;
     esac
     [ -f "$dir/hooks/$hook" ] || block "the profile $profile names $hook, which is not in its hooks/ directory"
-    printf '%s' "$input" | bash "$dir/hooks/$hook"; rc=$?
+    # Not `printf | bash`: under pipefail a hook that ends without reading the call breaks the pipe, and its 0 becomes
+    # printf's 141, a refusal at random (backlog #0-390).
+    bash "$dir/hooks/$hook" <<<"$input"; rc=$?
     case "$rc" in
         0) ;;
         2) exit 2 ;;
         *) block "the profile's $hook failed (exit $rc), so the call is refused" ;;
     esac
-done <<<"$hooks"
+# A here-string bash could not write would run no hook, read as "allowed" (backlog #0-400). Not reached today: on bash 5
+# the list goes over a pipe, and on bash 3.2 an earlier here-string of this hook fails first; kept as _lib.sh's loops are.
+done <<<"$hooks" || block "the profile's list of hooks could not be read (bash could not write its here-string), so the call is refused"
 exit 0

@@ -12,8 +12,24 @@
 #      workflows, git and gh, the denies of force pushes, merges, the network and the home directory's secrets, the
 #      env, dontAsk); `{baseBranch}` in a rule becomes the configuration's `baseBranch`;
 #   2. the profile's part, plugins/autopilot/profiles/<profile>/settings.json (the stack's build tool and secrets);
-#   3. derived from the product: an Edit and a Write deny for every entry of the three lists of its protected-path
-#      file (_protected.sh; a directory as `<dir>**`), and a WebFetch allow for every host of `verifierDomains`;
+#   3. derived from the product: an Edit deny for every entry of the three lists of its protected-path file
+#      (_protected.sh; a directory as `<dir>**`): Claude Code checks file tools against `Edit(path)` rules only, and
+#      they cover every tool that writes a file, Write included (backlog #0-210: tested 2026-12-11, an Edit deny alone
+#      refused the Write tool on a directory and on a file; the Write twins this wrote until then never matched);
+#      and a WebFetch allow for every host of `verifierDomains`;
+#      and the same entries as the two patterns guard-protected-bash.sh refuses a shell write by (backlog #0-372 AC1,
+#      ADR-0070 amended): env.FACTORY_PROTECTED_RE, every entry but those the session runs, matched anywhere in the
+#      command (a directory as itself or what is under it: its name followed by `/`, a space, a separator, a quote, a
+#      glob or brace character, a parenthesis, a redirection, a backquote, `$`, a backslash or the end, every character that ends
+#      a shell word, so `.factory*`, `{.git/autopilot,x}` and `.claude</dev/null` count too; and not right after
+#      `<` or `</`, so an XML tag of that name, a build file's `<plugins>` and `</plugins>`, is not the directory), and env.FACTORY_PROTECTED_RUN_RE, the entries the
+#      session's allow rules run (`Bash(./<entry> *)`, `Bash(./<entry>)` or `Bash(<entry> *)`, exactly: the build's
+#      wrapper; spelled otherwise it stays in the first pattern), matched only as the target of a write,
+#      since running one is the point. The hook held this product's own list as a literal copy; the copy is still a
+#      static value, written here and checked by --check, so the last line still does not parse the Markdown file;
+#      and env.FACTORY_PROTECTED_ENTRIES, the same entries as they are written (separated by `:`, which no entry holds,
+#      not by newlines, which a settings value may not carry to a hook intact; a directory ending in `/`), against which
+#      the hook compares a path write it reads as words, each path resolved (backlog #0-372 AC9);
 #   4. the product's own part, .factory/settings.extra.json: its other rules, and any other key (the marketplace the
 #      plugin is loaded from); its `env` entries override the core's;
 #   5. env.FACTORY_SETTINGS_SHA256, the hash settings-hash.sh gives this file and .claude/settings.json, which the
@@ -66,12 +82,15 @@ ALLOWED='{"core":    {"top": ["$comment", "$output-comment", "permissions", "env
           "profile": {"top": ["$comment", "permissions"],                         "permissions": ["allow", "deny"]},
           "product": {"top": ["$comment", "permissions", "env", "extraKnownMarketplaces"], "permissions": ["allow", "deny"],
                       "env": ["FACTORY_AUDIT_EVERY", "FACTORY_MAX_BLOCKED", "FACTORY_MAX_MERGES_PER_DAY"]}}'
+# The project's own settings load in the autopilot's session too: read here only for the two dead forms below.
+projectsettings=$(jq -e 'select(type == "object")' "$project") || { echo "autopilot-settings: cannot read the project's settings, $project" >&2; exit 1; }
 breaches=$(jq -rn --argjson allowed "$ALLOWED" \
-    --argjson core "$core" --argjson profile "$part" --argjson product "$own" \
-    --arg corefile "$plugin/settings/core.json" --arg profilefile "$PROFILE_DIR/settings.json" --arg productfile "$extra" '
+    --argjson core "$core" --argjson profile "$part" --argjson product "$own" --argjson project "$projectsettings" \
+    --arg corefile "$plugin/settings/core.json" --arg profilefile "$PROFILE_DIR/settings.json" --arg productfile "$extra" \
+    --arg projectfile "$project" '
     def strings: type == "array" and all(.[]; type == "string");
     {core: $core, profile: $profile, product: $product} as $in
-    | {core: $corefile, profile: $profilefile, product: $productfile} as $file
+    | {core: $corefile, profile: $profilefile, product: $productfile, project: $projectfile} as $file
     | ($allowed | to_entries[] | .key as $k | .value as $a | $in[$k] as $x
        | ($x | keys - $a.top | .[] | "\($file[$k]): the key \(.) is not one this input may hold (\($a.top | join(", ")))"),
          (if ($x | has("permissions")) and ($x.permissions | type) != "object" then "\($file[$k]): permissions is not an object" else empty end),
@@ -82,7 +101,16 @@ breaches=$(jq -rn --argjson allowed "$ALLOWED" \
       (if $core.permissions.defaultMode != "dontAsk" then "\($file.core): permissions.defaultMode must be dontAsk" else empty end),
       (($core.permissions.allow, $core.permissions.deny) | if strings and length > 0 then empty else "\($file.core): permissions.allow and permissions.deny must be lists of rules, not empty" end),
       (if ($core.env | type) == "object" and ($core.env | length) > 0 then empty else "\($file.core): env must hold the session\u0027s variables" end),
-      (if ($core["$output-comment"] | type) == "string" then empty else "\($file.core): $output-comment must be the written file\u0027s comment" end)')
+      (if ($core["$output-comment"] | type) == "string" then empty else "\($file.core): $output-comment must be the written file\u0027s comment" end),
+      # Two forms Claude Code never matches, as its own start-up warnings name them (backlog #0-210): a rule that ends
+      # in the `:*` prefix syntax and holds another `*` (that `*` is then literal), and a `Write(path)` rule (file
+      # tools are checked against `Edit(path)` only), in allow, deny and ask, in the three inputs and in the project
+      # settings, .claude/settings.json,
+      # which the session loads beside this file. Refused here, so the session never starts with a dead line.
+      ($in + {project: $project} | to_entries[] | .key as $k | (.value.permissions // {}) | select(type == "object") | (.allow // [], .deny // [], .ask // [])
+        | select(type == "array") | .[] | select(type == "string")
+        | (if test(":\\*\\)$") and (rtrimstr(":*)") | contains("*")) then "\($file[$k]): \(.) mixes `*` with the trailing `:*` prefix syntax, which Claude Code matches as a literal prefix (backlog #0-210)" else empty end),
+          (if test("^Write\\(.+\\)$") then "\($file[$k]): \(.) is never matched: file tools are checked against Edit(path) rules only, which cover Write (backlog #0-210)" else empty end))')
 if [ -n "$breaches" ]; then printf 'autopilot-settings: %s\n' "$breaches" >&2; exit 1; fi
 
 paths=""
@@ -90,6 +118,17 @@ for list in protected build-config runtime; do
     entries=$(protected_paths "$list") || { echo "autopilot-settings: the $list list of $PROTECTED_PATHS_FILE cannot be read" >&2; exit 1; }
     paths+="$entries"$'\n'
 done
+# An entry the hook could not read as a path (backlog #0-372, review round 2 of b2): FACTORY_PROTECTED_ENTRIES holds
+# the entries separated by `:`, and the hook refuses every path write when one is not letters, digits, `.`, `_`, `/`
+# or `-`; refused here, so a list the hook cannot use never reaches a session.
+bad=$(printf '%s' "$paths" | LC_ALL=C grep -v -E '^([A-Za-z0-9._/-]+)?$') && {
+    printf 'autopilot-settings: %s lists an entry the shell guard cannot read as a path (only letters, digits, . _ / -): %s\n' \
+        "$PROTECTED_PATHS_FILE" "$(printf '%s' "$bad" | head -1)" >&2; exit 1; }
+# And one it could never match: the hook compares each entry with a resolved path (no `./`, `//`, `/./`, `..`, nothing
+# absolute), so an entry written otherwise would protect nothing (the independent review of #0-372 b2, finding 6).
+bad=$(printf '%s' "$paths" | LC_ALL=C grep -E '^/|^\./|//|(^|/)\.(/|$)|(^|/)\.\.(/|$)') && {
+    printf 'autopilot-settings: %s lists an entry that is not a plain path from the root (no leading / or ./, no //, . or ..): %s\n' \
+        "$PROTECTED_PATHS_FILE" "$(printf '%s' "$bad" | head -1)" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -102,15 +141,23 @@ jq -n \
     def firsts: reduce .[] as $r ([]; if index([$r]) then . else . + [$r] end);
     def rule($p): "./" + (if ($p | endswith("/")) then $p + "**" else $p end);
     ($paths | split("\n") | map(select(length > 0))) as $ps
-    | [$ps[] | ("Edit(" + rule(.) + ")"), ("Write(" + rule(.) + ")")] as $protected
+    | [$ps[] | "Edit(" + rule(.) + ")"] as $protected
     | [$domains[] | split("/")[0] | "WebFetch(domain:" + . + ")"] as $web
+    | def esc: gsub("(?<c>[.^$*+?(){}|\\[\\]\\\\])"; "\\\(.c)");
+      ($core.permissions.allow + ($part.permissions.allow // []) + ($own.permissions.allow // [])) as $allows
+    | [$ps[] | select(endswith("/") | not) | . as $e
+       | select(any($allows[]; . == "Bash(./" + $e + " *)" or . == "Bash(./" + $e + ")" or . == "Bash(" + $e + " *)"))] as $run
+    | [$ps[] | . as $e | select(($run | index([$e])) | not)
+       | if endswith("/") then "(^|^/|[^</]|[^<]/)" + (rtrimstr("/") | esc) + "(/|[[:space:];&|\u0027\"*?{},()<>`$\\\\[]|$)" else esc end] as $alts
+    | ("(" + ($alts | join("|")) + ")") as $re
+    | (if ($run | length) > 0 then "(" + ($run | map(esc) | join("|")) + ")" else "" end) as $runre
     | ($core | walk(if type == "string" then gsub("\\{baseBranch\\}"; $base) else . end)) as $c
     | {"$comment": ("Written by plugins/autopilot/bin/autopilot-settings (backlog #0-349): never edit this file by hand; change its inputs (the plugin\u0027s settings/core.json, the profile\u0027s settings.json, the protected-path list, .factory/autopilot.json, .factory/settings.extra.json) and run it, Factory guards checks the result. " + $c["$output-comment"]),
        permissions: {
          defaultMode: $c.permissions.defaultMode,
          allow: ($c.permissions.allow + ($part.permissions.allow // []) + $web + ($own.permissions.allow // []) | firsts),
          deny: ($c.permissions.deny + $protected + ($part.permissions.deny // []) + ($own.permissions.deny // []) | firsts)},
-       env: ($c.env + ($own.env // {}))}
+       env: ($c.env + ($own.env // {}) + {FACTORY_PROTECTED_RE: $re, FACTORY_PROTECTED_RUN_RE: $runre, FACTORY_PROTECTED_ENTRIES: ($ps | join(":"))})}
       + (if $own | has("extraKnownMarketplaces") then {extraKnownMarketplaces: $own.extraKnownMarketplaces} else {} end)' >"$tmp/settings.json"
 
 hash=$("$plugin/scripts/settings-hash.sh" "$tmp/settings.json" "$project") || { echo "autopilot-settings: cannot hash the settings" >&2; exit 1; }

@@ -36,10 +36,13 @@ a new channel, a new combination of powers).
   the diff changes, which of the three it has after the change; name the three and the agent.
 - **FAC-S02 The network.** Only an agent whose definition names `WebFetch` fetches, and only what
   `plugins/autopilot/hooks/webfetch-allowlist.sh` allows: `https`, a host *and* path prefix, no query string. An entry is a
-  path prefix nobody else can write under, never a whole host. A host opened in `.devcontainer/init-firewall.sh` is
-  open to every process of the container and by IP, so to every site on the same addresses. `WebSearch` stays
-  denied. A new external service is `NEEDS_HUMAN` (`_common.md`). Backed by: `check-web-access.sh` (only the
-  verifier names `WebFetch`, none `WebSearch`, the hook in the plugin's `hooks.json` with no option, its mode chosen
+  path prefix nobody else can write under, never a whole host (`_config.sh` refuses one, backlog #0-358, and no more than
+  that: `github.com/s` passes it and opens every account whose name starts with `s`; who can write under a prefix is
+  yours to judge). On GitHub `<owner>/<repo>/blob/` is not such a prefix: it also serves the commits
+  of anyone's fork, by their sha. Nor is `blob/v`: `v<anything>-<n>-g<sha>`, a name of the form `git describe` prints,
+  is served as that commit though no such tag exists (SF-2026-03). A host opened in `.devcontainer/init-firewall.sh` is
+  open to every process of the container and by IP, so to every site on the same addresses. `WebSearch` stays denied. A new external service is `NEEDS_HUMAN` (`_common.md`). Backed by: `check-hook-entries.rb` (only the
+  verifier names `WebFetch`, none `WebSearch`, backlog #0-390), `check-web-access.sh` (the hook in the plugin's `hooks.json` with no option, its mode chosen
   by the session, backlog #0-346, the autopilot's allow
   rules equal the hook's hosts, the firewall opens each) and the hook's own tests (`test-hooks.sh`). Check: a new or
   widened entry of the allow-list, and who else can write under its prefix; a host opened in the firewall, and which
@@ -53,24 +56,41 @@ a new channel, a new combination of powers).
   hook of that session refuses the option: pre-approved means no prompt, in a session that reads the change (review
   round 2 of #0-161; #0-165 removed them from `/autopilot:review` and `/autopilot:accept`, #0-167 is the rest). No allow rule or
   `allowed-tools` entry of an autopilot session runs a program that can remove or move a path it does not name
-  (`rm`, `find`, `mv`, an interpreter, `git clean`, a wrapper such as `env`): the runtime state the factory trusts
-  (`.ai/runs/LOCK`, `state.json`, the factory-ops marks, `.ai/STOP`) is gitignored, out of every diff, and the shell
-  guard sees only a command that names it (#0-235, ADR-0054). A new `SAFE_PREFIXES` entry of
-  `check-agent-commands.rb` whose program can, that acts on the working tree the state lives in (git's `add`, `rm`,
-  `mv`, `switch`: exemptions until #0-236 moves the state out), or that is wider than the allow rules it covers, an
-  allow rule whose text holds a shell operator, or an `EXEMPT_RULES` entry without a concrete reason, is a finding.
-  `git_runtime_unsafe` (`_lib.sh`) is a heuristic over git's forms, not this control: a change that calls it one, or
-  drops a form it refuses, is a finding. A guard that matches a protected path as text resolves the spellings a path
-  takes without changing first (`//`, `/./`; `..` where Claude Code does not refuse it): one that checks the literal
-  spelling only is a finding (review round 3 of #0-235: `git log --output=.ai/runs//LOCK` overwrote the lock).
+  (`rm`, `find`, `mv`, an interpreter, `git clean`, a wrapper such as `env`): the shell guard sees only a command
+  that names a path (#0-235, ADR-0054). The runtime state the factory trusts to decide (the lock, `state.json`, the
+  factory-ops marks, the seed and isolation records, the record that the hooks are live, the stop switch) is in git's
+  own directory (`git rev-parse --git-path autopilot`, #0-236), which git never tracks, stages or removes on a switch,
+  and which the protected entry `.git/` keeps from the shell guard and the file tools: a file the workflow, a hook or
+  the preflight trusts to decide a gate that lives anywhere an agent's allowed command or the branch's own code could
+  have written it before it is read is a finding (code run through the build is the one exception, #0-116). A new
+  `SAFE_PREFIXES` entry of `check-agent-commands.rb` whose program can, or that is wider than the allow rules it
+  covers, an allow rule whose text holds a shell operator, or an `EXEMPT_RULES` entry without a concrete reason, is a
+  finding. `git_path_unsafe` (`_lib.sh`; `git_runtime_unsafe` until #0-372) reads git's path forms against the
+  protected entries; a change that drops a form it refuses is a finding. A path write the shell
+  guard can read as words (`git add|rm|mv|checkout|restore`, `mkdir`) is read so, each path resolved (`./`, `//`,
+  `/./`, `..`) and compared with the protected entries without regard to case, and for a write that changes the tree
+  also with what holds one: a protected directory named without its slash, or an ancestor of one (`.ai`, the root),
+  counts as that path (#0-354: `git mv plugins old; git mv x plugins` put a session's own hooks where the plugin
+  loads from); a guard that matches such a write as text only, or drops the ancestor, is a finding. An output
+  redirection to a file and git's `--output` are refused whatever the path (#0-372 AC9). A guard that reads words
+  handles every quoting bash takes or refuses it (`$'..'`, `$".."`: `\x67` is a `g`), reads a path in the bytes a
+  case-insensitive disk folds or refuses them (`pluginſ` is `plugins` on APFS), and matches a git long option in
+  every abbreviation git takes (`--pathspec-fr=`, `--outp=`); it reads, or refuses, a command over lines, a comment
+  (`#'` turned the reading of the next line), a heredoc, and an assignment or a wrapper before the program
+  (`GIT_WORK_TREE=. git rm`, `env git mv`, any program before it, not a list of wrappers), and a path as the program
+  it is given reads it (git's pathspec takes `\` as a glob's escape: `A\GENTS.md` is `AGENTS.md`); one that does not is
+  a finding (review rounds 1 and 2 and the independent review of #0-372 b2). The text patterns stay as the
+  second line: they resolve the spellings a path takes without changing first (`//`, `/./`): one that checks the
+  literal spelling only is a finding (review round 3 of #0-235: `git log --output=.ai/runs//LOCK` overwrote the
+  lock).
   A mode of a guard hook
   that lets a command through by its first words allows its options and arguments too, so it names the forms it
   allows, and an argument that reads outside the repository's tracked files (a directory whose own files a tool
   loads, a renderer pointed at a directory) is one of them only when the hook checks where it leads (#0-182). Backed by:
-  `check-web-access.sh` (every agent declares `tools:`, the verifier's exact read scope in the plugin's `hooks.json`),
-  `check-hook-entries.rb` (each agent's guard keyed on it in `hooks.json`, backlog #0-346) and
+  `check-web-access.sh` (the verifier's exact read scope in the plugin's `hooks.json`), `check-hook-entries.rb` (every
+  agent declares `tools:`, backlog #0-390, and each agent's guard is keyed on it in `hooks.json`, backlog #0-346) and
   `check-agent-commands.rb` rule 4 (every Bash allow rule starts with a safe prefix or is a reasoned exemption, and
-  holds no shell operator) and `test-hooks.sh` (the forms `git_runtime_unsafe` refuses).
+  holds no shell operator) and `test-hooks.sh` (the forms `git_path_unsafe` and `redirect_unsafe` refuse).
   Check: a widened `tools:`, scope or prefix, or a scope dropped from one of its places; a new allow rule,
   `allowed-tools` entry or hook mode, and every option and argument of the command it lets through.
 - **FAC-S04 A guard fails closed.** Every way a PreToolUse guard can fail ends in `exit 2`: its helper does not
@@ -87,7 +107,8 @@ a new channel, a new combination of powers).
   `profile-hook.sh`) refuses when it cannot. A hook that cannot start or times out is blocked by Claude Code, through
   `"onFailure": "block"` on every hook entry (ADR-0039). Backed by: `test-hooks.sh` (its fail-closed table runs each
   hook into the failures it lists) and `check-hook-entries.rb` (every entry is in the plugin's
-  `plugins/autopilot/hooks/hooks.json`, backlog #0-346, and is a command hook with `onFailure: "block"`, not `async`, a
+  `plugins/autopilot/hooks/hooks.json`, backlog #0-346, and is a command hook with `onFailure: "block"` and a `timeout`
+of 1 to 120 s (backlog #0-416), not `async`, a
   hook of `plugins/autopilot/hooks/` with plain arguments and a row in that table; every hook a profile's `profile.json`
   names is an executable file of its `hooks/` with a row in `PROFILE_FAILS_CLOSED`, and nothing else is there; no settings file, and no frontmatter
   of an agent, skill or command, subdirectories too, carries hooks; the plugin's manifest and root load nothing else; no
@@ -96,7 +117,7 @@ a new channel, a new combination of powers).
 - **FAC-S05 No secret within reach of an agent that can send.** The secret-file deny rules of both settings
   files apply to it, its read scope excludes them, and a path check counts as no check for a file the branch's own
   code could have written: a symlink, a second hard link, a file under `.ai/runs/` before the gate wrote it
-  (#0-160). Check: a new read path, scope or file an agent that can send reaches, and who could have written it
+  (#0-160; the runtime state the gates trust, FAC-S03). Check: a new read path, scope or file an agent that can send reaches, and who could have written it
   before the agent reads it.
 - **FAC-S06 The owner's decisions stay the owner's.** The session denies keep a session from merging past the
   ruleset (`--admin`, the API), approving a PR, changing the rulesets, environments, secrets or collaborators, or
@@ -105,6 +126,23 @@ a new channel, a new combination of powers).
   of `.claude/settings.json` and `.claude/settings.autopilot.json`, and every new allow rule or hook mode that would
   let one of those commands through. (`repository-settings.rb check` compares GitHub's own settings, not these
   denies.)
+
+- **FAC-S07 Git configuration that runs what the repository holds.** Some of git's configuration makes a plain git
+  command run a program, or read more configuration: `core.hooksPath` and `core.fsmonitor`, `include.path` and
+  `includeIf.*.path`, a filter driver (`filter.<name>.clean`, `smudge`, `process`), a diff or merge driver
+  (`diff.<name>.command`, `diff.<name>.textconv`, `diff.external`, `merge.<name>.driver`), an alias that starts with `!`.
+  Set to a path the branch can write, or to a driver whose program is one, it runs a branch's code in the session of
+  whoever runs `git status`, or replaces the pre-commit scan with the branch's own hook (#0-363). No script, image,
+  settings file or instruction of the factory sets one to a path in the working tree: a hook is installed where a
+  checkout does not change it, as a file of `.git/hooks` or in a directory only root writes that the system's
+  `core.hooksPath` names (a devcontainer's image). The autopilot's session is denied `git config`, and `git -c … commit`
+  and `GIT_CONFIG_*` before a commit are refused by `commit_unsafe` (`_lib.sh`). Backed by: `test-hooks.sh` (the forms of a commit
+  outside the closed one), and `check-agent-commands.rb` rules 4 and 5 together: rule 4's closed SAFE_PREFIXES decides which programs an allow
+  rule may run at all (a wrapper or a pattern over a directory of code fails there), and rule 5 adds whether it may
+  commit unseen (an assignment or a wrapper first, git with an option before its subcommand, or a git subcommand that may
+  commit; backlog #0-396 AC13); the options of git fetch and push are `guard-git-push.sh`'s, one exact form of each. Check: every `git config`, `git -c`, `GIT_CONFIG_*` and gitconfig file the diff adds or changes, the
+  key it sets and who can write what it points to; a `.gitattributes` line that names a `filter=`, `diff=` or `merge=`
+  driver, and where that driver is configured.
 
 ## 2. Architecture (`review-architecture`)
 
@@ -157,7 +195,8 @@ a new channel, a new combination of powers).
 Lint Workflows (`ci.yml`) runs actionlint, shellcheck of every tracked `.sh` (`check-shell.rb`), no download
 outside `install-pinned-tool.sh` (`check-downloads.rb`), zizmor, the pinned tools against their publisher
 (`check-pinned-tools.sh`) and the repository settings (`repository-settings.rb check`); Factory guards runs the
-factory scripts' tests (`test-*.sh`), the escape markers' and the queue's checks. No rule of this file rests on
+tests of the product's own checks, the escape markers' and the queue's checks; the plugin's tests (`tests/`,
+`hooks/test-hooks.sh`) and the cases of its checks (`checks/`) run in `profitbuild/factory`'s CI (backlog #0-393). No rule of this file rests on
 them: the rules for CI's supply chain are #0-136's. A check that is missing for a rule above is not a reason to
 block; name it in `ruleGap` as a candidate.
 

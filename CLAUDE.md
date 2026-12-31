@@ -54,7 +54,11 @@ The plugin's rules speak in general words; here:
 
 ## Conventions
 
-- **Commits:** Conventional Commits with the module as scope: `fix(core): ...`, `feat(api): ...`, `docs: ...`.
+- **Commits:** Conventional Commits with the module as scope: `fix(core): ...`, `feat(api): ...`, `docs: ...`; the
+  plugin's pin and settings are `ci(autopilot): ...`. The message's format is `plugins/autopilot/rules/commit-format.md`.
+- **Branches of the owner:** `fix/`, `feat/`, `refactor/`, `docs/`, `ci/` or `perf/`, then the numbers of the backlog items
+  the change works on, if any, then a short name (`fix/0-1-discount-range`).
+- **The owner's ship step:** `/autopilot:ship`, after a review; work reaches `main` by a pull request.
 - **Tests:** `<Class>Test` beside its package under `src/test/java`; JUnit 5 and AssertJ in `core`, `@WebMvcTest`
   in `api`. JaCoCo's `check` needs 60% of a module's lines in `verify`.
 - **Backlog:** `TODO` comments cite an item (`backlog #0-N`); add it to `BACKLOG.md` first.

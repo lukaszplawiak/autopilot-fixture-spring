@@ -6,7 +6,27 @@
 #   backlog_json <protected-re> < BACKLOG.md
 #                                      → [{id, title, type, branchPrefix, priority, status, autopilot, risk,
 #                                           complexity, dependsOn:[ids], followUpOf, touches, modules:[...],
-#                                           protected:[paths], order}]
+#                                           protected:[paths], touchesErrors:[...], files:[paths], order}]
+#     The **Autopilot:** and **Touches:** lines are read with the lines that continue them (backlog #0-335): every
+#     next line up to a blank one, a heading (`#`s and a space, so `#0-4` is text, as in Markdown) or a
+#     line that starts with another `**` field; the Autopilot line's own fields (Risk, Complexity, Depends on,
+#     Follow-up of) continue it on a line of their own, joined with ` · ` as on one line, so that a line without its
+#     closing ` · ` does not run one value into the next (review round 2 of #0-335). Under Touches such a line is
+#     joined with a space: joined with ` · `, field() would cut Touches there and drop it with what follows, a
+#     protected path or a misplaced Depends on (review round 3 of #0-335); with a space it reads as an unknown module
+#     and the item is refused. A tab is read as a space: the fields travel to jq as
+#     tab-separated columns, and a tab inside one moved Touches into another column (review round 1 of #0-335).
+#     Fixed: only the first line was read, so a wrapped Touches hid the protected path on its second line from the
+#     gates, and a wrapped Autopilot line lost its Risk, Complexity and Depends on (an item could start before its
+#     dependency). Reading too much can only add a module the configuration does not know, or a protected path:
+#     both refuse the item, the safe side. The **Type:** line is read alone, as start-item.sh reads it: its status
+#     on a second line would let next-item.sh choose an item that start-item.sh then refuses on every run (review
+#     round 1 of #0-335).
+#     modules: the parts of Touches between its top-level commas, what is in parentheses dropped, nested parentheses
+#     included (backlog #0-201: `root (README.md (a section), CLAUDE.md)` gave the module "CLAUDE.md)").
+#     touchesErrors: what is wrong with Touches, as text: parentheses that do not balance, a module that is not one of
+#     KNOWN_MODULES (impact written after a `;` instead of in parentheses reads as one). check-queue.sh refuses every
+#     ready or queued item that has one (backlog #0-201).
 #     branchPrefix: the prefix of the item's branch, from its **Type:** (BRANCH_PREFIX_OF below), or null for a type
 #     that has none (design, a misspelt one): next-item.sh does not choose such an item.
 #     protected: the paths of .ai/rules/protected-paths.md that the item's **Touches:** names
@@ -14,11 +34,23 @@
 #     may name a protected path only to refer to it (an existing check), so the criteria are not read.
 #     A bare `ci` (no parentheses) counts too: `ci` is .github/ and scripts/, and everything tracked under
 #     both is protected today — a Touches line must name the path for the gate to judge it.
+#     files: the paths inside Touches' parentheses, as they are written (backlog #0-403 AC9): a word with a slash, or
+#     a name with an extension (`README.md`), its backticks already gone (field() drops them); a repository named
+#     before its paths (`factory (owner/name: …)`) is not one (AC10). No form is required of Touches and none is
+#     checked, so the field is only as good as the text: a bare name (`_lib.sh`) meets only the same bare name, never
+#     a path that ends in it, and two items naming two different README.md files meet; a word with a dot (`R2.7`)
+#     passes as a name, and two parts and a colon (`k8s/overlays: …`) read as a repository and are dropped
+#     (the independent review of factory#55). Read only by autopilot-backlog, to warn of two items that would write one
+#     file; no gate rests on it.
 #   done_json      < BACKLOG-DONE.md   → ["0-1", "0-18", …]
 #   readied_items <before> <after>     → ["0-50", …]: the items whose section the change from <before> to <after>
 #                                        (two BACKLOG.md files) made or changed, and that are `ready` or `human-only`
 #                                        after it: the items a /autopilot:ready PR readied (backlog #0-220, audit-data.sh)
-#   queue_json     < queue.md          → {markers: bool, rows: [{index, pos, item, why}]}
+#   queue_json     < queue.md          → {markers: bool, lateHeaders: [n], twiceNamed: [name], badRows: [{row, cells, header}],
+#                                          escapedPipes: [line], notRows: [line],
+#                                          rows: [{index, pos, item, why, group, row}]}: the columns by their
+#                                        header's names, so the optional `Group` column may stand anywhere (backlog
+#                                        #0-402); without a header, or without a Group column, as before (group "")
 #
 # Ids are bare ("0-25"), without "#". The order of an item is its row in the open-items table.
 # ============================================================
@@ -28,7 +60,7 @@
 # onto the same configuration's modules since backlog #0-345 (it held a list of its own before). The names below are
 # those both use
 # (plugins/autopilot/rules/planning.md, "Touches"):
-#   root   files at the repository root (pom.xml, README.md, CLAUDE.md, Makefile), .ai/context/,
+#   root   files at the repository root (the build file, README.md, CLAUDE.md, Makefile), .ai/context/,
 #          architecture-tests/
 #   docs   docs/          k8s   k8s/          docker   docker/          ci   .github/, scripts/, plugins/ (the factory's plugin, #0-346)
 # Read by the scripts that source this file (check-queue.sh), not here (backlog #0-149).
@@ -43,13 +75,59 @@
 # prefix. backlog_json needs it set: a caller runs config_load first.
 
 # The lock of an item by a branch's name (backlog #0-278 AC11, ADR-0060 D8 as amended): item 0-N is held by a branch
-# whose name contains /0-N- (a slash, the item, a dash), and by no other. A jq definition, put in front of next-item.sh's
-# program; its cases are .github/scripts/fixtures/item-lock-branches.tsv, which test-queue.sh runs through this very
-# definition and profitbuild/factory's dispatcher (src/github/item-lock.mjs) through a copy of the file, held equal to
-# it by check-factory-copies.rb (ADR-0061): one rule, two implementations, the same cases. Fixed: the rule lived only
-# inside next-item.sh's program, and the dispatcher's copy of it was checked against nothing of the product's.
+# that names it right after a slash, a dash after it, alone or in a run of items: `fix/0-226-0-228-scope` holds #0-226 and
+# #0-228, and numbers further on (`fix/0-9-to-5-0-14-x`) are none. A jq definition, put in front of next-item.sh's
+# program; its cases are plugins/autopilot/tests/fixtures/item-lock-branches.tsv, which test-queue.sh runs through this very
+# definition and profitbuild/factory's dispatcher (src/github/item-lock.mjs) through its own, from the same file (backlog
+# #0-393; it was a copy before): one rule, two implementations, the same cases. Fixed: the rule lived only
+# inside next-item.sh's program, and the dispatcher's copy of it was checked against nothing of the product's. Fixed
+# (backlog #0-422, review round 1 of factory#66): only the first item of a run was held, so the autopilot could start one
+# that a session's branch named second.
 # shellcheck disable=SC2016 # $locks and $id are jq's variables, not the shell's
-LOCKED_BY_JQ='def lockedBy($id): [$locks[] | select(contains("/" + $id + "-"))] | first // null;'
+LOCKED_BY_JQ='
+    def branchItems: [scan("/(0-[0-9]+(?:-0-[0-9]+)*)-") | .[0] | scan("0-[0-9]+")];
+    def lockedBy($id): [$locks[] | select(any(branchItems[]; . == $id))] | first // null;
+'
+
+# Whether a ready item can start, and if not why (backlog #0-403 AC4): next-item.sh's rule, moved here so that
+# autopilot-backlog says "can start" by the very rule the autopilot chooses by, as LOCKED_BY_JQ is shared. A jq
+# definition, put after LOCKED_BY_JQ in front of a program that has bound $byId (the items by id), $done (the done ids),
+# $locks and $prefixOf (the configuration's branchPrefixes). null: it can start. Only check-queue.sh's checks, run
+# first by next-item.sh, are not repeated here (its header).
+# shellcheck disable=SC2016 # jq's variables, not the shell's
+WHY_JQ='
+    def isDone($id): ($done | index($id)) != null;
+    def why($id):
+      ($byId[$id]) as $it
+      | if $it == null then (if isDone($id) then "done" else "not in BACKLOG.md on main" end)
+        elif $it.autopilot != "ready" then "not ready (Autopilot: \(if $it.autopilot == "" then "none" else $it.autopilot end))"
+        elif ($it.status | startswith("Open") | not)
+          then "its status is not Open (Status: \(if $it.status == "" then "none" else $it.status[0:60] end)): start-item.sh starts only an Open item"
+        elif $it.type == "design" then "a design item"
+        elif $it.branchPrefix == null
+          then "its type (Type: \(if $it.type == "" then "none" else $it.type[0:40] end)) has no branch prefix: one of \($prefixOf | keys | join(", ")) (.factory/autopilot.json, branchPrefixes)"
+        elif ($it.protected | length) > 0
+          then "Touches names \($it.protected | join(", ")), a path the autopilot may not write (.ai/rules/protected-paths.md): make it human-only or split it"
+        elif ([$it.dependsOn[] | select(isDone(.) | not)] | length) > 0
+          then "waits for \([$it.dependsOn[] | select(isDone(.) | not) | "#" + .] | join(", "))"
+        elif lockedBy($id) != null then "in progress or blocked (branch \(lockedBy($id)))"
+        else null end;
+'
+
+# The items a pull request's title names (backlog #0-403 AC6, AC7): the plugin's repository is not the product's, so
+# its branches are not read, and its CONTRIBUTING.md has the title name a product's items, as "(<product> backlog #0-N)" or
+# "(<product> backlog #0-N, #0-M)". Every `#0-N` after the first "backlog #0-" is one, compared whole, so #0-4 is never
+# #0-40; "backlog" in any case, since "Backlog" is the slip a title most often has, and no other form ("backlog: #0-N",
+# "backlog item #0-N"): a title not in the form shows no work in progress (the independent review of factory#55). Its
+# cases are plugins/autopilot/tests/fixtures/item-pr-titles.tsv. Read only by autopilot-backlog: next-item.sh's
+# lock stays the branch's name alone (LOCKED_BY_JQ).
+# shellcheck disable=SC2016 # jq's code, not the shell's
+TITLE_ITEMS_JQ='def titleItems: if test("backlog #0-[0-9]"; "i") then (sub("^.*?backlog (?=#0-[0-9])"; ""; "i") | [scan("#(0-[0-9]+)") | .[0]]) else [] end;'
+
+# The items a clone's directory names (backlog #0-422), for autopilot-backlog alone, when the clone's branch names none: the
+# run its name ends with (`tool-0-226`, `tool-0-226-0-228`). Cases: plugins/autopilot/tests/fixtures/item-directory-names.tsv.
+# shellcheck disable=SC2016 # jq's code, not the shell's
+DIRECTORY_ITEMS_JQ='def directoryItems: [scan("(?:^|-)(0-[0-9]+(?:-0-[0-9]+)*)$") | .[0] | scan("0-[0-9]+")];'
 
 # KNOWN_MODULES, the values above, is the configuration's `modules` plus `areas`, set by config_load (backlog #0-344).
 
@@ -68,10 +146,23 @@ AWK_FIELDS='
 backlog_json() {
     local protected_re=${1:?backlog_json needs the protected-path regex (_protected.sh)}
     LC_ALL=C awk "$AWK_FIELDS"'
+        function endfield() {
+            if (fk == "Autopilot") {
+                auto = field(fl, "Autopilot"); risk = field(fl, "Risk"); cx = field(fl, "Complexity")
+                deps = field(fl, "Depends on"); fup = field(fl, "Follow-up of")
+            }
+            else if (fk == "Touches") touches = field(fl, "Touches")
+            fk = ""
+        }
         function flush() {
+            endfield()
             if (id != "") printf "I\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, title, type, prio, status, auto, risk, cx, deps, fup, touches
             id = ""
         }
+        { gsub(/\t/, " ") }
+        fk != "" && !/^ *$/ && !/^#+( |$)/ &&
+            (!/^\*\*/ || /^\*\*(Risk|Complexity|Depends on|Follow-up of):\*\*/) { fl = fl ((fk == "Autopilot" && /^\*\*/) ? " \302\267 " : " ") $0; next }
+        fk != "" { endfield() }
         /^\| *\[0-[0-9]+\]/ {
             split($0, c, "|"); tid = c[2]; sub(/^ *\[/, "", tid); sub(/\].*/, "", tid)
             printf "T\t%s\t%s\n", tid, trim(c[5]); next
@@ -82,13 +173,34 @@ backlog_json() {
         }
         /^## / { flush(); next }
         id != "" && /^\*\*Type:\*\*/ && type == "" { type = field($0, "Type"); prio = field($0, "Priority"); status = field($0, "Status") }
-        id != "" && /^\*\*Autopilot:\*\*/ && auto == "" {
-            auto = field($0, "Autopilot"); risk = field($0, "Risk"); cx = field($0, "Complexity")
-            deps = field($0, "Depends on"); fup = field($0, "Follow-up of")
-        }
-        id != "" && /^\*\*Touches:\*\*/ && touches == "" { touches = field($0, "Touches") }
+        id != "" && /^\*\*Autopilot:\*\*/ && auto == "" { fk = "Autopilot"; fl = $0; next }
+        id != "" && /^\*\*Touches:\*\*/ && touches == "" { fk = "Touches"; fl = $0; next }
         END { flush() }
-    ' | jq -R -s --arg protected "$protected_re" --argjson prefixOf "$BRANCH_PREFIX_OF" '
+    ' | jq -R -s --arg protected "$protected_re" --argjson prefixOf "$BRANCH_PREFIX_OF" --argjson known "$KNOWN_MODULES" '
+        # The parts of a Touches value between its top-level commas, and whether its parentheses balance.
+        def topLevel:
+          reduce explode[] as $c ({depth: 0, part: [], parts: [], unbalanced: false};
+            if $c == 40 then .depth += 1
+            elif $c == 41 then (if .depth == 0 then .unbalanced = true else .depth -= 1 end)
+            elif .depth > 0 then .
+            elif $c == 44 then .parts += [.part | implode] | .part = []
+            else .part += [$c] end)
+          | {parts: (.parts + [.part | implode]), unbalanced: (.unbalanced or .depth > 0)};
+        # The paths inside the parentheses of a Touches value (#0-403 AC9, AC10; the header, "files"): the text
+        # inside them, a repository named before its paths dropped (owner/name and a colon, no dot), cut at spaces,
+        # commas and semicolons, a closing colon or full stop dropped; a word with a slash, or a name of two
+        # characters or more with an extension (so "e.g." is none).
+        def touchesFiles:
+          reduce explode[] as $c ({depth: 0, out: []};
+            if $c == 40 then .depth += 1 | .out += [32]
+            elif $c == 41 then .depth = ([.depth - 1, 0] | max) | .out += [32]
+            elif .depth > 0 then .out += [$c] else .out += [32] end)
+          | .out | implode
+          | gsub("(^|\\s)[A-Za-z0-9_-]+/[A-Za-z0-9_-]+:"; " ")
+          | [splits("[\\s,;]+") | sub("[:.]+$"; "")
+             | select(test("^[A-Za-z0-9_.*-]+(/[A-Za-z0-9_.*-]*)*$") and (test("^[0-9.]+$") | not)
+                      and (test("/") or test("^[^/]{2,}\\.[A-Za-z0-9]{1,5}$")))]
+          | unique;
         split("\n") | map(select(length > 0) | split("\t")) as $rows
         | ($rows | map(select(.[0] == "T")) | to_entries
             | map({key: .value[1], value: {order: .key, priority: .value[2]}}) | from_entries) as $table
@@ -96,15 +208,21 @@ backlog_json() {
             id: .[1], title: .[2], type: (.[3] | ascii_downcase), branchPrefix: ($prefixOf[.[3] | ascii_downcase] // null),
             priority: .[4], status: .[5],
             autopilot: (.[6] | ascii_downcase), risk: (.[7] | ascii_downcase), complexity: (.[8] | ascii_downcase),
-            dependsOn: [.[9] | scan("0-[0-9]+")],
+            dependsOn: ([.[9] | scan("0-[0-9]+")] | unique),
             followUpOf: ([.[10] | scan("0-[0-9]+")] | first // null),
             touches: .[11],
-            modules: (.[11] | gsub("\\([^)]*\\)"; "") | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+            files: (.[11] | touchesFiles),
+            unbalanced: (.[11] | topLevel | .unbalanced),
+            modules: (.[11] | topLevel | .parts | map(gsub("^\\s+|\\s+$"; ""))
                       | map(select(length > 0 and . != "—" and . != "-")) | unique),
             protected: ([.[11] | scan($protected)]
                         + (if (.[11] | test("(^|,)\\s*ci\\s*(,|$)")) then ["ci (no path given)"] else [] end)
                         | unique)
-          } | . + {order: ($table[.id].order // 9999),
+          } | . + {touchesErrors: ((if .unbalanced then ["its parentheses do not balance in Touches"] else [] end)
+                                   + [.modules[] | select(. as $m | $known | index($m) | not)
+                                      | "unknown module \"\(.)\" in Touches"])}
+            | del(.unbalanced)
+            | . + {order: ($table[.id].order // 9999),
                    priority: (if .priority == "" then ($table[.id].priority // "") else .priority end)})'
 }
 
@@ -144,19 +262,61 @@ done_json() {
 }
 
 queue_json() {
+    # The header row names the columns (`#`, `Item`, `Why here`, and the optional `Group` of backlog #0-402): a queue
+    # without a Group column keeps its three, in the order it always had, which is also the default with no header.
+    # Only the table's first row may be its header: a later row with an `Item` cell would change which column every row
+    # after it is read from, while the rendered table shows it as an ordinary row, so the owner would approve one order
+    # and the scripts read another (review round 1 of #0-402). Such a row is reported (H) and check-queue.sh refuses it.
+    # For the same reason (the independent review of #0-402) a header that names a column twice is reported (D: the
+    # scripts would read the last, a reader the first), and so is a row whose cells are not as many as the header's
+    # (C): an escaped `\|` is one cell where the table is rendered and two here, so every cell after it would be read
+    # one column off. Rows are numbered as the owner counts them, the header aside, in every report (`row`).
+    # The count alone does not close it (review round 3 of #0-402): an escaped pipe with one cell fewer keeps it, and
+    # GitHub shows the cell after the pipe in the next column. So no line between the markers may hold `\|` at all, and
+    # every line that is not blank starts with `|` (GitHub shows a row without it, which these scripts would not read):
+    # both are reported (E, P) with the line of the file, and refused.
     LC_ALL=C awk "$AWK_FIELDS"'
+        BEGIN { posC = 2; itemC = 3; whyC = 4; groupC = 0; rows = 0; hn = 0 }
         /<!-- queue:start -->/ { on = 1; seen++; next }
         /<!-- queue:end -->/   { on = 0; seen++; next }
+        on && !/^\|/ && !/^[ \t]*$/ { printf "P\t%d\n", NR; next }
+        on && index($0, "\\|") { printf "E\t%d\n", NR; next }
         on && /^\|/ {
-            n = split($0, c, "|"); item = trim(c[3]); pos = trim(c[2])
-            if (item == "Item" || $0 ~ /^[|: -]+$/) next
-            id = ""; if (match(item, /0-[0-9]+/)) id = substr(item, RSTART, RLENGTH)
-            printf "Q\t%s\t%s\t%s\n", pos, id, trim(c[4])
+            n = split($0, c, "|")
+            if ($0 ~ /^[|: -]+$/) next
+            rows++
+            header = 0
+            for (i = 2; i < n; i++) if (trim(c[i]) == "Item") header = 1
+            row = rows - (hn ? 1 : 0)
+            if (header && rows > 1) { printf "H\t%d\n", row; next }
+            if (header) {
+                hn = n
+                for (i = 2; i < n; i++) {
+                    h = trim(c[i])
+                    if (named[h]++ == 1) printf "D\t%s\n", h
+                    if (h == "#") posC = i; else if (h == "Item") itemC = i
+                    else if (h == "Why here") whyC = i; else if (h == "Group") groupC = i
+                }
+                next
+            }
+            if (hn && n != hn) { printf "C\t%d\t%d\t%d\n", row, n - 2, hn - 2; next }
+            # The Item cell is the id and nothing else (review round 4 of #0-402): an id taken from anywhere in the
+            # cell let an HTML comment or a link the rendered table hides (`<!-- #0-99 --> #0-40` shows #0-40) name
+            # the item the scripts read. Any other cell reads as no id, which check-queue.sh refuses.
+            item = trim(c[itemC]); id = ""; if (item ~ /^#?0-[0-9]+$/) id = substr(item, index(item, "0-"))
+            printf "Q\t%s\t%s\t%s\t%s\t%d\n", trim(c[posC]), id, trim(c[whyC]), (groupC ? trim(c[groupC]) : ""), row
         }
         END { printf "M\t%d\n", seen }
     ' | jq -R -s '
         split("\n") | map(select(length > 0) | split("\t")) as $rows
         | { markers: (($rows | map(select(.[0] == "M")) | first | .[1] | tonumber) == 2),
+            lateHeaders: ($rows | map(select(.[0] == "H") | .[1] | tonumber)),
+            twiceNamed: ($rows | map(select(.[0] == "D") | .[1])),
+            escapedPipes: ($rows | map(select(.[0] == "E") | .[1] | tonumber)),
+            notRows: ($rows | map(select(.[0] == "P") | .[1] | tonumber)),
+            badRows: ($rows | map(select(.[0] == "C") | {row: (.[1] | tonumber), cells: (.[2] | tonumber),
+                                                         header: (.[3] | tonumber)})),
             rows: ($rows | map(select(.[0] == "Q")) | to_entries
-                   | map({index: .key, pos: .value[1], item: .value[2], why: (.value[3] // "")})) }'
+                   | map({index: .key, pos: .value[1], item: .value[2], why: (.value[3] // ""),
+                          group: (.value[4] // ""), row: (.value[5] | tonumber)})) }'
 }

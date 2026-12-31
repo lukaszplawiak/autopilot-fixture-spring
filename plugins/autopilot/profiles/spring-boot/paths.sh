@@ -11,9 +11,10 @@
 #      "docs":       files that document the product besides the Markdown the core finds (application*.yml),
 #      "humanReasons": why the owner must decide (each one a sentence), empty when nothing of this profile's says so,
 #      "details": {migrations, editedAppliedMigrations, entities, k8s, pomSupplyChainLines, deletedTests,
-#                  disabledTestsAdded, buildConfig}: what the reasons rest on, for the record}
-# Moved from changed-paths.sh (the patterns, their reasons and their history unchanged), so that the core names no
-# stack; the workflow reads `dimensions` and `humanReasons`, not this profile's field names (ADR-0070).
+#                  disabledTestsAdded, buildConfig}: what the reasons and dimensions rest on, for the record
+#                  (entities: the changed main source files that map or declare an enum)}
+# Moved from changed-paths.sh (the patterns, their reasons and their history unchanged at the move; the migration
+# reviewer's trigger changed since, backlog #0-384), so that the core names no stack; the workflow reads `dimensions` and `humanReasons`, not this profile's field names (ADR-0070).
 # ============================================================
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -62,7 +63,21 @@ for f in $(grep -E '/src/main/resources/db/migration/' <<<"$deleted" || true); d
     on_base "$f" && edited_applied="$edited_applied$f (deleted)"$'\n'
 done
 [ -n "$edited_applied" ] && reason "applied migrations edited: $(printf '%s' "$edited_applied" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')"
-entities=$(printf '%s\n' "$java_diff" | grep -E '^\+.*@(Entity|Table|Column|Version)\b' | head -1 || true)
+# What is stored: a changed main source file that maps (an entity, an embeddable, a mapped superclass, a converter) or
+# declares an enum, at the merge base or now, whatever its changed lines say (rule MIG-03). Fixed (backlog #0-384): this
+# matched added lines with four annotations, but a field's annotation stands on the line above it, so a changed type or
+# name, an attribute of a multi-line @Column, a relation and a removed field called no reviewer. An enum counts wherever
+# it stands: its column's CHECK lists its values, the validation at the start does not compare them, and a value
+# without a migration failed every INSERT of it at runtime. A line with a `*` or `/` before the word is a comment's.
+mapped_re='^([^*/]*[[:space:]])?(@([A-Za-z_]+\.)*(Entity|Embeddable|MappedSuperclass|Converter)|enum[[:space:]]+[A-Za-z_][A-Za-z0-9_]*)([^A-Za-z0-9_]|$)'
+mapped=""
+for ref in "$mb" HEAD; do
+    found=$(git grep --no-color -lE "$mapped_re" "$ref" -- '*.java'); rc=$?
+    # 1 is "no such file"; anything above is git failing.
+    [ "$rc" -le 1 ] || die "cannot search the Java files of $ref"
+    mapped="$mapped$(cut -d: -f2- <<<"$found")"$'\n'
+done
+entities=$(match '(^|/)src/main/.*\.java$' | grep -Fx -f <(sed '/^$/d' <<<"$mapped") || true)
 # .dockerignore decides what reaches every image's build context (since backlog #0-141 an allowlist of
 # the service jars), so it is the k8s reviewer's, like the Dockerfiles that read it. So is a
 # <service>/Dockerfile.dockerignore: BuildKit uses it instead of the root file for that Dockerfile's build.
@@ -82,7 +97,10 @@ coverage_cfg=$(printf '%s\n' "$pom_diff" | grep -E '^[+-]' | grep -vE '^(\+\+\+|
     | grep -E '<(minimum|maximum|counter|value|element|limits?|rules?|phase|includes?)([[:space:]/>])|<goal>[[:space:]]*check[[:space:]]*</goal>' | head -3 || true)
 [ -n "$coverage_cfg" ] && build_config="${build_config}pom.xml: coverage check configuration changed"$'\n'
 [ -n "$build_config" ] && reason "build configuration changed: $(printf '%s' "$build_config" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')"
-deleted_tests=$(grep -E '/src/test/' <<<"$deleted" || true)
+# The whole test tree, resources included, at the repository's root too: wider than profile.json's testPaths (the test
+# code a claim-settling round may add, backlog #0-415) on purpose, since a deleted resource weakens the tests as much
+# (review round 1 of #0-415: '/src/test/' missed a root module's src/test/).
+deleted_tests=$(grep -E '(^|/)src/test/' <<<"$deleted" || true)
 [ -n "$deleted_tests" ] && reason "tests deleted: $(printf '%s' "$deleted_tests" | paste -sd, - | sed 's/,/, /g')"
 disabled_added=$(printf '%s\n' "$java_diff" | grep -cE '^\+.*@Disabled' || true)
 [ "${disabled_added:-0}" -gt 0 ] && reason "$disabled_added @Disabled added"
@@ -110,7 +128,7 @@ jq -n --argjson modules "$(json_list "$(modules_of "$files")")" --argjson all "$
       --argjson dimensions "$(json_list "$dimensions")" --argjson ruleFiles "$(json_list "$rule_files")" \
       --argjson docs "$(json_list "$docs")" --argjson reasons "$(json_list "$reasons")" \
       --argjson migrations "$(json_list "$migrations")" --argjson editedApplied "$(json_list "$edited_applied")" \
-      --arg entities "$entities" --argjson k8s "$(json_list "$k8s")" --arg pomSupply "$pom_supply" \
+      --argjson entities "$(json_list "$entities")" --argjson k8s "$(json_list "$k8s")" --arg pomSupply "$pom_supply" \
       --argjson deletedTests "$(json_list "$deleted_tests")" --argjson disabledAdded "${disabled_added:-0}" \
       --argjson buildConfig "$(json_list "$build_config")" '
 { modules:$modules, allModules:$all, dimensions:$dimensions, ruleFiles:$ruleFiles, docs:$docs, humanReasons:$reasons,

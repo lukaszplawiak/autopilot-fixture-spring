@@ -18,14 +18,20 @@ settings deny writes to these paths.
 3. After confirmation, on a new branch `chore/audit-<report file name without .md>` (e.g.
    `chore/audit-2026-11-03-pipeline`: one audit writes a report per target, so the date alone would collide):
    - apply each accepted or modified change exactly as shown, to the target file named in the
-     recommendation (an agent definition, or the `## Calibration` section of a rule file), each line
-     ending with ` (R-…)` so the next audit can find it;
+     recommendation when it is the product's own (the `## Calibration` section of a product's rule file; an agent
+     definition, a core rule or a skill is the plugin's: see the next point), each line
+     ending with ` (R-…)` so the next audit can find it; an adjustment for every dimension goes to the product's
+     `.ai/rules/review/_calibration.md` (made if it does not exist), never to the plugin's `_common.md`, which is the
+     same for every product and which the product's pinned copy may not change (backlog #0-351 AC5);
+   - change nothing under the product's `plugins/autopilot/` (an agent definition, a core rule, a skill): it is a copy
+     pinned to a commit of the plugin's own repository, whose check fails on any change. Such a recommendation becomes
+     a draft backlog item instead, a change of the plugin there (backlog #0-351, #0-394);
    - for a recommendation that is a draft backlog item, add it to `BACKLOG.md` with the next free number
      and no `**Autopilot:**` line;
    - append one row per recommendation (every decision, including reject and defer) to
      `.ai/audit/decisions.md`;
    - if a calibration section would grow past ~15 lines, stop and ask which lines to remove.
 4. Run `scripts/factory-admin/state-reset.sh audit` (resets the audit counter) and remind the owner to delete
-   `.ai/STOP` if the audit trigger created it.
+   the stop switch if the audit trigger created it (`rm "$(git rev-parse --git-path autopilot)/STOP"`).
 5. Give the git commands to commit and push the branch and open the PR (CODEOWNERS will ask the owner to
    approve it — that is intended).

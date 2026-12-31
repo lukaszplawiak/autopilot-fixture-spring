@@ -49,7 +49,7 @@ read, and every marker while an autopilot PR is authored by the owner's own logi
 commit's author or committer and a GitHub signature vouch for nothing. The report names what did not count. A marker
 that is not well-formed (`**Escaped from:** <stage>` without `**Fixes:** #0-<digits>` before it) does not reach the
 data at all: Factory guards refuses it (backlog #0-128). The autopilot cannot push onto a branch of the
-owner's PR (it pushes only its run's own branch, recorded in `.ai/runs/LOCK`, backlog #0-131); another account's
+owner's PR (it pushes only its run's own branch, recorded in the run's lock, `.git/autopilot/LOCK`, backlog #0-131, #0-236); another account's
 commit there is the owner's to see before merging. The `ownerIsAutopilot` limit above holds for markers too, and more widely: it is read from the PRs of the
 period, while a marker may come from any earlier one, so a marker from an autopilot PR opened on the owner's login
 in an earlier period would count. None exists: the autopilot has run as its own account (`lukaszplawiakbot`) since
@@ -90,9 +90,9 @@ A `high` severity with `low` confidence is listed separately as "serious if true
 
 | Kind | Target |
 |---|---|
-| universal — how the agent works in any project | the agent definition, `plugins/autopilot/agents/<name>.md` (`.claude/agents/` before backlog #0-347; the ready-checker, planner, architect, implementer, reviewers, acceptance-reviewer, shipper) |
-| a step the owner runs | the skill: the factory's in `plugins/autopilot/skills/<name>/SKILL.md` (`/autopilot:ready`, `/autopilot:plan-backlog`, `/autopilot:review`; `.claude/skills/` before backlog #0-347), the owner's own in `.claude/skills/<name>/SKILL.md` (`/myship`) |
-| project-specific — calibration to this codebase | the `## Calibration` section of the rule file the agent reads (`.ai/rules/review/<dimension>.md`, `acceptance.md`, `implementation.md`, `ready.md`, `planning.md`) |
+| universal — how the agent works in any project | the agent definition, `plugins/autopilot/agents/<name>.md` (`.claude/agents/` before backlog #0-347; the ready-checker, planner, architect, implementer, reviewers, acceptance-reviewer, shipper), changed in the plugin's own repository: in a product, whose copy is pinned, a draft backlog item (backlog #0-351) |
+| a step the owner runs | the skill: the factory's in `plugins/autopilot/skills/<name>/SKILL.md` (`/autopilot:ready`, `/autopilot:plan-backlog`, `/autopilot:review`; `.claude/skills/` before backlog #0-347), changed in the plugin's own repository (in a product, a draft backlog item), `/autopilot:ship` among them; a ship step the product's `CLAUDE.md` names in its place is the product's file |
+| project-specific — calibration to this codebase | a product's file, never the plugin's (a product runs a pinned copy of it, which no line of its own may change: backlog #0-351 AC5): for one review dimension, the `## Calibration` section of `.ai/rules/review/<dimension>.md`; for every dimension, `.ai/rules/review/_calibration.md`; for an agent whose rules are the plugin's core (`acceptance.md`, `implementation.md`, `ready.md`, `planning.md`), a draft backlog item, until a product has a place of its own for those (backlog #0-394) |
 | a missing hard gate | a draft backlog item (a test or CI check beats a prompt line) |
 
 The pipeline audit picks the row for the stage it addresses (its section below); for the `review` stage it
@@ -137,14 +137,17 @@ it; predicting more than happened is not a miss.
 | `implementation-drift` | beyond both, and both predicted the same | the implementer: scope creep, or something nobody foresaw (check `handoff.md` and the follow-ups) |
 | `unclear-item` | beyond both, and they predicted different things | the item itself: ambiguous, or too big (`ready.md`) |
 | `within-plan` / `diff-outside-plan` | the item had no Touches | as above, two sources only |
-| `within-touches` / `diff-outside-touches` | the architect predicted no modules | as above, two sources only |
-| `not-measured` | nothing predicted (also every resumed item), or the diff reached no module | — |
+| `within-touches` / `diff-outside-touches` | the architect predicted no modules, or a resumed run, which has no plan (its PR says `skipped`) | as above, two sources only; on a resume a miss may be the plan's, which this run did not see |
+| `not-measured` | nothing predicted, a Touches a resume could not read (its PR says why), the diff reached no module, or a run BLOCKED before a test gate passed | — |
+
+When no line that begins `Scope:` holds one of these, it is `scope:unreadable` in the audit data (backlog #0-228): the
+shipper did not copy the category from the record.
 
 One case is noise; a pattern across items is a finding. `backlog-estimate-off` is also the exit
 criterion of the Touches experiment (`planning.md`).
 
-**Stop stage** — for a BLOCKED item, `.ai/runs/state.json` (`history[]`, in the audit data) records the
-phase that stopped it (`pick`, `plan`, `implement`, `review`, `acceptance`, `ship`) and its draft PR. That
+**Stop stage** — for a BLOCKED item, the run's `state.json` (`.git/autopilot/state.json`, `history[]`, in the audit data) records the
+phase that stopped it (`pick`, `plan`, `implement`, `review`, `settle`, `acceptance`, `ship`) and its draft PR. That
 is where the problem was **detected**; where it was **introduced** is the auditor's finding, read from the
 draft PR, `handoff.md`, the item's text and the `/autopilot:ready` PR that made it ready (its "Ready check" section;
 `git log -L` on the item in `BACKLOG.md` finds it). A wide gap between the two (introduced in `/autopilot:ready`,
@@ -170,8 +173,8 @@ agent: a problem shows up later than it starts, and only the whole chain shows w
 **Cases** are derived by `plugins/autopilot/scripts/audit-data.sh`, never chosen: an autopilot item that was BLOCKED, took
 more than one review round, had a scope category that points at a stage (`backlog-estimate-off`, `plan-off`,
 `implementation-drift`, `unclear-item`, `diff-outside-plan`, `diff-outside-touches`; `consistent`, `within-*` and
-`not-measured` are clean), an acceptance other than ACCEPT, or an owner label `human:fp-*`, `human:missed-*` or
-`human:introduced-*`; a BLOCKED run without a PR; and an escaped defect (`**Fixes:** #0-N · **Escaped from:**
+`not-measured` are clean) or a scope line the audit cannot read (`scope:unreadable`), an acceptance other than ACCEPT,
+or an owner label `human:fp-*`, `human:missed-*` or `human:introduced-*`; a BLOCKED run without a PR; and an escaped defect (`**Fixes:** #0-N · **Escaped from:**
 <stage>`, vouched for as above; one whose stage cannot be read is an `escaped:unparsed` case). Each carries the item's merged `/autopilot:ready` PR.
 
 **Which `/autopilot:ready` PR** (backlog #0-220): the newest one that readied the item and was merged before the run started
@@ -198,6 +201,7 @@ then is that rule, not a case, unless its acceptance reason names another.
 | `plan` | architect | `.ai/work/<item>/progress.md` (the plan line, the rules listed), a Proposed ADR |
 | `implement` | implementer | the diff, `handoff.md`, the self-check, the test gate |
 | `review` | the panel, the verifier | the verdicts and rounds in the PR, its "Unverified claims" |
+| `settle` | the implementer (`settle-claims`), the gate, the raising dimensions with security and general, the verifier (backlog #0-415) | the PR's "The claim-settling round": per claim settled by a test, left and why, or the round taken back and why; the count of claims it settles decides #0-418 |
 | `acceptance` | acceptance-reviewer | the acceptance JSON |
 | `ship` | shipper, the owner's merge | the PR body, labels, what reached `main` |
 
